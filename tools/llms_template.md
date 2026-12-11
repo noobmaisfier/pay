@@ -4,7 +4,7 @@
 
 <!-- Fichier généré par tools/gen_llms_full.py à partir du code (signatures, extraits compilés, SQL, contrat JSON). Ne pas éditer à la main : édite tools/llms_template.md puis relance le script. -->
 
-Module Go : `github.com/noobmaisfier/pay` (Go ≥ 1.27.5). Paquet npm : `@noobmaisfier/pay-client`. Version : 0.1.0 (non taggée).
+Module Go : `github.com/noobmaisfier/pay` (Go ≥ 1.27.5). Paquet npm : `@noobmaisfier/pay-client`. Version : 0.1.0.
 Statut : **aucun adapter n'a été exécuté contre l'API réelle de son provider.** Les tests s'appuient sur les docs des providers, leurs SDK officiels et des serveurs HTTP factices. Les points non vérifiés sont listés en section « Limites ».
 
 ## Table des matières
@@ -73,7 +73,7 @@ go get github.com/noobmaisfier/pay/providers/adyen    # seulement si tu l'utilis
 npm install @noobmaisfier/pay-client                   # client TypeScript (React optionnel)
 ```
 
-Dans le dépôt source, `providers/stripe/go.mod` et `providers/adyen/go.mod` contiennent un `replace github.com/noobmaisfier/pay => ../..` pour le développement local : retire-le après avoir taggé le cœur (ex. `v0.1.0`), et lance `go mod tidy` une fois (les `go.sum` livrés ne sont pas complets).
+Dans le dépôt source, `providers/stripe/go.mod` et `providers/adyen/go.mod` dépendent du cœur publié (`github.com/noobmaisfier/pay v0.1.0`), sans `replace`. Pour modifier le cœur et un provider en même temps, utilise un `go.work` local (`go work init . providers/stripe providers/adyen`) plutôt qu'un `replace` commité.
 
 Variables d'environnement usuelles (aucune n'est lue par la lib : c'est ton code qui les passe aux `Config`) :
 `WAVE_API_KEY`, `WAVE_SIGNING_SECRET`, `WAVE_WEBHOOK_SECRET`, `PAYDUNYA_MASTER_KEY`, `PAYDUNYA_PRIVATE_KEY`, `PAYDUNYA_TOKEN`, `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `ADYEN_API_KEY`, `ADYEN_HMAC_KEY`.
@@ -670,7 +670,7 @@ Deux migrations à copier dans tes migrations qlx (adapte les types d'id et le n
 | Wave : « success URL must use https » | URL de retour non https | utilise https |
 | TypeScript `invalid_response` | le backend a renvoyé autre chose que le contrat (page HTML d'un proxy, statut inconnu) | vérifie la route et le contrat (annexe C) |
 | `waitForPayment` rend `authorized` alors que tu attendais `succeeded` | l'arrêt par défaut est « le client a fini » | passe `until: (p) => isFinal(p.status)` |
-| `go build` échoue dans `providers/stripe` ou `providers/adyen` | `replace` local, `go.sum` incomplet | `go mod tidy` ; retire le `replace` après avoir taggé le cœur |
+| `go build` échoue dans `providers/stripe` ou `providers/adyen` | version du cœur non résolue | vérifie que le tag `v0.1.0` (ou la version requise) existe sur GitHub ; `go mod tidy` |
 
 ## 14. Limites et points non vérifiés
 

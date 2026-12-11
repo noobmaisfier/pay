@@ -164,7 +164,7 @@ go test ./...                                   # cœur, billing, marketplace, p
 (cd client-ts && npm install && npm test)        # 23 tests, contrat partagé avec Go
 ```
 
-Les `go.mod` de `providers/stripe` et `providers/adyen` contiennent un `replace` local vers le cœur : retire-le après avoir taggé `github.com/noobmaisfier/pay` (ex. `v0.1.0`).
+`providers/stripe` et `providers/adyen` dépendent du cœur publié `github.com/noobmaisfier/pay v0.1.0` (plus de `replace`). Pour modifier le cœur et un provider en même temps, utilise un `go.work` local (`go work init . providers/stripe providers/adyen`) ou un `replace` temporaire non commité.
 
 ## Pas encore fait
 
