@@ -1,0 +1,27 @@
+# Python (tools/gen_llms_full.py)
+__pycache__/
+*.py[cod]
+
+# Node / TypeScript (client-ts)
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Sorties de build / test Go
+*.test
+*.out
+coverage.*
+
+# Secrets et fichiers locaux
+.env
+.env.*
+!.env.example
+*.local
+
+# OS / éditeurs
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/

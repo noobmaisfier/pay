@@ -1,0 +1,10 @@
+{
+  "provider": "wave",
+  "id": "cos-18qq25rgr100a",
+  "reference": "order-42",
+  "amount": { "amount": 5000, "currency": "XOF" },
+  "status": "succeeded",
+  "transactionId": "TCN4Y4ZC3FM",
+  "createdAt": "2026-12-08T10:13:04Z",
+  "paidAt": "2026-12-08T10:15:32Z"
+}

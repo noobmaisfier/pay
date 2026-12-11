@@ -1,0 +1,30 @@
+{
+  "name": "@noobmaisfier/pay-client",
+  "version": "0.1.0",
+  "description": "Client TypeScript léger pour la lib Go pay : crée un checkout, suit un paiement. Zéro dépendance (React optionnel).",
+  "type": "module",
+  "license": "MIT",
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "exports": {
+    ".": { "types": "./dist/src/index.d.ts", "import": "./dist/src/index.js" },
+    "./react": { "types": "./dist/src/react.d.ts", "import": "./dist/src/react.js" }
+  },
+  "files": ["dist/src", "README.md"],
+  "sideEffects": false,
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.json && node --test \"dist/test/*.test.js\""
+  },
+  "peerDependencies": { "react": ">=18" },
+  "peerDependenciesMeta": { "react": { "optional": true } },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/react": "^18.3.0",
+    "@types/react-test-renderer": "^18.3.0",
+    "react": "^18.3.1",
+    "react-test-renderer": "^18.3.1",
+    "typescript": "^5.6.0"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "provider": "adyen-manual",
+  "id": "8535",
+  "reference": "order-44",
+  "amount": { "amount": 5000, "currency": "EUR" },
+  "status": "authorized",
+  "transactionId": "8535"
+}

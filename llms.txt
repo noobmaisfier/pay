@@ -1,0 +1,31 @@
+# pay
+
+> Lib Go de paiement pour SaaS et marketplaces (Wave, PayDunya, Stripe, Adyen) : cœur sans dépendance, commissions et grand livre purs, abonnements avec prorata, client TypeScript. Elle ne touche jamais à ta base de données.
+
+La documentation complète, générée depuis le code (signatures Go et TypeScript, extraits compilés, SQL, contrat JSON), est dans un seul fichier : llms-full.txt. Lis d'abord sa section « Règles à suivre » avant d'écrire du code.
+
+## Documentation
+
+- [llms-full.txt](llms-full.txt): documentation complète en un fichier (concepts, providers, marketplace, billing, client TypeScript, workflows, SQL, dépannage, API)
+- [README.md](README.md): présentation et démarrage rapide
+
+## Code
+
+- [pay.go](pay.go): types du cœur (Money, Payment, Event, statuts, erreurs)
+- [provider.go](provider.go): interfaces de capacités (Provider, Refunder, Capturer, Payouter...)
+- [router.go](router.go): routage par règles avec fallback
+- [webhook.go](webhook.go): WebhookHandler générique
+- [marketplace/](marketplace/): commissions, split natif ou reversement, grand livre, réconciliation
+- [billing/](billing/): abonnements, relances, changement de plan avec prorata
+- [payhttp/](payhttp/): handlers HTTP pour le client TypeScript
+- [client-ts/](client-ts/): client TypeScript et hooks React
+- [providers/](providers/): adapters Wave, PayDunya, Stripe, Adyen
+
+## Données
+
+- [migrations/](migrations/): schéma SQL à copier dans tes migrations
+- [contract/](contract/): fixtures JSON partagées par les tests Go et TypeScript
+
+## Optional
+
+- [examples/](examples/): exemples d'intégration exécutables

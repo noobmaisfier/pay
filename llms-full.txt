@@ -1,0 +1,3577 @@
+# pay : documentation complète
+
+> Lib Go de paiement flexible pour SaaS et marketplaces. Un cœur sans dépendance, des adapters (Wave, PayDunya, Stripe, Adyen), des briques pures (commissions, grand livre, abonnements avec prorata) et un client TypeScript. Elle ne touche JAMAIS à ta base de données et n'envoie aucun message : ton app persiste (qlx) et notifie.
+
+<!-- Fichier généré par tools/gen_llms_full.py à partir du code (signatures, extraits compilés, SQL, contrat JSON). Ne pas éditer à la main : édite tools/llms_template.md puis relance le script. -->
+
+Module Go : `github.com/noobmaisfier/pay` (Go ≥ 1.27.5). Paquet npm : `@noobmaisfier/pay-client`. Version : 0.1.0 (non taggée).
+Statut : **aucun adapter n'a été exécuté contre l'API réelle de son provider.** Les tests s'appuient sur les docs des providers, leurs SDK officiels et des serveurs HTTP factices. Les points non vérifiés sont listés en section « Limites ».
+
+## Table des matières
+
+- 1. Ce que fait la lib, et ce qu'elle ne fait pas
+- 2. Règles à suivre pour écrire du code avec cette lib
+- 3. Installation et organisation des modules
+- 4. Concepts fondamentaux
+- 5. Le cœur : routeur, webhooks, interfaces de capacités
+- 6. Providers
+- 7. Marketplace : commissions, répartition, grand livre
+- 8. Abonnements
+- 9. API HTTP et client TypeScript
+- 10. Workflows complets
+- 11. Schéma SQL
+- 12. Sécurité : liste de contrôle
+- 13. Dépannage
+- 14. Limites et points non vérifiés
+- 15. Annexes : références générées depuis le code
+- 16. Glossaire
+
+## 1. Ce que fait la lib, et ce qu'elle ne fait pas
+
+Elle fait :
+- **Encaisser** par redirection vers une page de paiement hébergée (checkout), avec routage par devise et basculement automatique entre providers.
+- **Recevoir des webhooks** vérifiés (signature) et normalisés en un seul type `Event`, avec clés d'idempotence déterministes.
+- **Après le paiement** : remboursements, litiges (chargebacks), capture manuelle (Adyen), expiration.
+- **Marketplace** : commissions, répartition entre vendeurs (split natif du provider, sinon reversement après encaissement), grand livre à écritures idempotentes, réconciliation des reversements.
+- **Abonnements** par lien de paiement (pour les providers sans prélèvement automatique) : facturation, relances, délai de grâce, essai, annulation, changement de plan avec prorata.
+- **Client TypeScript** et handlers HTTP prêts à monter.
+
+Elle ne fait PAS :
+- Aucune base de données, aucun ORM, aucun « repository ». Elle renvoie des valeurs (`Event`, `Entry`, `Subscription`) ; tu les persistes avec tes requêtes qlx.
+- Aucun envoi d'email/SMS/WhatsApp (les liens de paiement et relances sont à envoyer par ton app).
+- Aucun ordonnanceur : tu appelles `Evaluate`, `ReconcilePayouts`, etc. depuis tes propres crons.
+- Aucune authentification : `payhttp` te demande de la fournir (`resolve`, `authorize`).
+- Pas d'abonnements natifs avec tokenisation de carte (Stripe/Adyen), pas de capture manuelle Stripe, pas d'Orange Money ni de CinetPay.
+
+## 2. Règles à suivre pour écrire du code avec cette lib
+
+Ces règles évitent les erreurs qui coûtent de l'argent. Un assistant qui génère du code avec `pay` doit les appliquer sans qu'on les lui demande.
+
+**Toujours**
+1. **Le montant vient du serveur.** Le navigateur envoie une intention (`{"orderId":"42"}`), jamais un prix. Le `CheckoutResolver` relit la commande dans la base et vérifie le propriétaire.
+2. **Passe le corps BRUT** à `ParseWebhook` / `WebhookHandler`. Un JSON re-sérialisé invalide les signatures (Wave, Stripe, Adyen).
+3. **Mets `Event.ID` sous contrainte `UNIQUE`** (`PRIMARY KEY (provider, event_id)`) et ignore les doublons : les providers garantissent « au moins une fois », jamais l'ordre.
+4. **Ne livre qu'à `payment.succeeded`.** `payment.authorized` = fonds réservés mais pas encaissés (capture manuelle). La page `success_url` ne prouve rien. Le polling du client TypeScript est une commodité d'affichage.
+5. **Stocke `Payment.TransactionID`** à `payment.succeeded` : c'est la clé qui relie les remboursements et litiges (`refund.*`, `dispute.*`) au paiement d'origine.
+6. **Réserve la `Reference` d'un reversement en base AVANT de payer** (`INSERT ... ON CONFLICT DO NOTHING`), via le `claim` de `marketplace.Execute`.
+7. **Traite `pay.ErrAmbiguous` comme « issue inconnue »** : ne rejoue pas, vérifie chez le provider, marque `ambiguous`.
+8. **Montants en entiers** (`pay.Money{Amount, Currency}`), unités minimales de la devise. XOF n'a pas de décimales. Aucun `float`.
+9. **Persiste l'état d'un abonnement et ses actions dans la même transaction**, puis envoie les liens (outbox). `Evaluate` est idempotent.
+10. **Un paiement reçu ne se perd jamais** : `billing.ErrExpired` et `billing.ErrNoPendingChange` signalent de l'argent encaissé que tu dois rembourser ou appliquer.
+11. **Rends l'`authorize` obligatoire** sur `payhttp.PaymentHandler` (le constructeur panique sans lui).
+
+**Jamais**
+1. Ne fais pas confiance à un montant, une devise ou un vendeur venant du client.
+2. N'ignore pas silencieusement une capacité manquante : un provider qui ne sait pas faire quelque chose renvoie `pay.ErrUnsupported`. Propage l'erreur.
+3. N'invente pas d'interface « repository » autour de la lib : la persistance est de la responsabilité de l'app (qlx).
+4. Ne rejoue pas automatiquement un reversement PayDunya (aucune idempotence côté provider).
+5. Ne traite pas un `payment.failed` comme un échec définitif : c'est une **tentative** échouée, le client peut réessayer. L'échec définitif est `payment.expired` (ou `canceled`).
+6. N'utilise pas `Payment.Status` des événements `refund.*` / `dispute.*` : il est vide, lis `Event.Refund` / `Event.Dispute` et `Payment.TransactionID`.
+7. Ne mets pas de clés API dans le navigateur ni dans le paquet TypeScript : le client n'en a aucune.
+
+## 3. Installation et organisation des modules
+
+| Chemin d'import | Module Go | Dépendances externes |
+|---|---|---|
+| `github.com/noobmaisfier/pay` (cœur) | principal | aucune (stdlib) |
+| `.../pay/billing`, `.../pay/marketplace`, `.../pay/payhttp` | principal | aucune |
+| `.../pay/providers/wave`, `.../pay/providers/paydunya` | principal | aucune (HTTP direct) |
+| `.../pay/providers/stripe` | module séparé | `stripe-go/v87` (SDK officiel) |
+| `.../pay/providers/adyen` | module séparé | `adyen-go-api-library/v21` (SDK officiel) |
+
+Stripe et Adyen sont des modules séparés pour que les apps qui ne les utilisent pas ne tirent pas leurs SDK.
+
+```bash
+go get github.com/noobmaisfier/pay
+go get github.com/noobmaisfier/pay/providers/stripe   # seulement si tu l'utilises
+go get github.com/noobmaisfier/pay/providers/adyen    # seulement si tu l'utilises
+npm install @noobmaisfier/pay-client                   # client TypeScript (React optionnel)
+```
+
+Dans le dépôt source, `providers/stripe/go.mod` et `providers/adyen/go.mod` contiennent un `replace github.com/noobmaisfier/pay => ../..` pour le développement local : retire-le après avoir taggé le cœur (ex. `v0.1.0`), et lance `go mod tidy` une fois (les `go.sum` livrés ne sont pas complets).
+
+Variables d'environnement usuelles (aucune n'est lue par la lib : c'est ton code qui les passe aux `Config`) :
+`WAVE_API_KEY`, `WAVE_SIGNING_SECRET`, `WAVE_WEBHOOK_SECRET`, `PAYDUNYA_MASTER_KEY`, `PAYDUNYA_PRIVATE_KEY`, `PAYDUNYA_TOKEN`, `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `ADYEN_API_KEY`, `ADYEN_HMAC_KEY`.
+
+## 4. Concepts fondamentaux
+
+### 4.1 Money
+
+`pay.Money{Amount int64, Currency string}` : unités minimales (centimes pour EUR, francs pour XOF). `Currency` en majuscules (ISO 4217). Constructeurs : `pay.New(amount, "xof")` (normalise la casse), `pay.XOF(5000)`, `pay.EUR(1050)`.
+Décimales : zéro pour XOF, XAF, XPF, KMF, DJF, GNF, BIF, RWF, UGX, JPY, KRW, VND, CLP, PYG, VUV ; trois pour BHD, IQD, JOD, KWD, LYD, OMR, TND ; deux pour le reste.
+`Money.Decimal()` donne la chaîne décimale (`"1000"` pour 1000 XOF, `"10.50"` pour `EUR(1050)`), format attendu par Wave. `pay.ParseDecimal("10.5", "EUR")` fait l'inverse.
+
+### 4.2 Reference, Checkout, Payment
+
+- `CheckoutRequest.Reference` : **ton** identifiant (commande, facture, `sub_...`). Obligatoire, ≤ 255 caractères. Elle revient dans `Event.Payment.Reference` (selon les provider, voir 4.7).
+- `CheckoutRequest` : `Reference`, `Amount`, `Description`, `SuccessURL`, `CancelURL` (obligatoires), `CustomerEmail`, `RestrictToPhone` (E.164, Wave), `Metadata`, `IdempotencyKey`, `Splits`.
+- `Checkout{Provider, ID, URL, ExpiresAt}` : redirige le client vers `URL`. `ID` sert à `GetPayment` / `Expire`.
+- `Payment{Provider, ID, Reference, Amount, Status, FailureCode, FailureMessage, TransactionID, CreatedAt, PaidAt}`. Les champs inconnus sont vides/zéro.
+
+### 4.3 Statuts
+
+| De | Vers (transitions valides de `Status.CanTransitionTo`) |
+|---|---|
+| `pending` | `authorized`, `succeeded`, `failed`, `expired`, `canceled` |
+| `authorized` | `succeeded`, `canceled`, `expired` |
+| `failed`, `expired`, `canceled` | `succeeded` seulement |
+| `succeeded` | `refunded` |
+| `refunded` | aucune |
+
+Règle « l'argent reçu l'emporte » : un succès confirmé par le provider est toujours accepté, même après `failed`, `expired` ou `canceled` (un paiement réellement encaissé ne doit pas disparaître parce qu'une notification est arrivée en retard).
+`Status.Final()` est faux pour `pending` et `authorized`, vrai pour les autres.
+Un `payment.failed` n'est PAS une transition : le statut reste `pending`. Pour appliquer un événement de façon sûre : `UPDATE ... SET status = $new WHERE ... AND status IN (<états dont la transition est valide>)`.
+
+### 4.4 Événements
+
+`Event{ID, Provider, Type, Payment, Refund, Dispute, Raw}`. `Raw` est le corps brut (à archiver en `jsonb`).
+
+| `Event.Type` | Signification | `Payment.Status` | À lire |
+|---|---|---|---|
+| `payment.succeeded` | encaissé | `succeeded` | `Payment` (Reference, Amount, TransactionID, PaidAt) |
+| `payment.authorized` | fonds réservés, pas encaissés (capture manuelle) | `authorized` | `Payment.TransactionID` pour `Capture` |
+| `payment.failed` | tentative échouée, le client peut réessayer | `pending` | `FailureCode`, `FailureMessage` |
+| `payment.expired` | non payé à temps / autorisation expirée | `expired` | |
+| `payment.canceled` | autorisation annulée avant capture | `canceled` | |
+| `payment.capture_failed` | capture échouée, même APRÈS un `succeeded` | `authorized` (ne bouge pas) | alerte, ne livre pas |
+| `refund.succeeded`, `refund.failed` | remboursement | vide | `Event.Refund`, `Payment.TransactionID` |
+| `dispute.opened`, `dispute.won`, `dispute.lost` | litige / chargeback | vide | `Event.Dispute`, `Payment.TransactionID` |
+
+`Dispute{ID, Amount, Reason, Status (open|won|lost), FundsWithdrawn, RespondBy}`. `FundsWithdrawn` vrai = le provider a déjà débité ton solde : reprends le montant au vendeur.
+
+### 4.5 Erreurs
+
+Sentinelles (à tester avec `errors.Is`) :
+
+| Erreur | Sens | Que faire |
+|---|---|---|
+| `pay.ErrUnsupported` | capacité non supportée par ce provider (ou ces parts) | choisis un autre provider/mode ; ne l'ignore pas |
+| `pay.ErrInvalidSignature` | webhook non authentique | 401 (fait par `WebhookHandler`) |
+| `pay.ErrIgnoredEvent` | événement valide mais non géré | 200 sans traitement |
+| `pay.ErrNotFound` | ressource inconnue du provider | |
+| `pay.ErrNoProvider` | aucune règle du routeur ne matche | configure `Default(...)` |
+| `pay.ErrTemporary` | échec transitoire en traitant un webhook (re-vérification impossible) | 503, le provider rejoue s'il le supporte |
+| `pay.ErrAmbiguous` | issue inconnue d'un appel qui déplace de l'argent | NE REJOUE PAS, vérifie le provider |
+
+`*pay.Error{Provider, Code, Message, HTTPStatus, Retryable, Err}` : erreur normalisée des providers. `Retryable` vrai pour réseau, 429, 5xx ; jamais pour une validation. Le `Router` ne bascule sur le provider suivant QUE sur une `*pay.Error` retryable.
+
+### 4.6 Clés d'idempotence (toutes déterministes)
+
+| Quoi | Clé | Où la mettre en `UNIQUE` |
+|---|---|---|
+| Événement webhook | `Event.ID` | `(provider, event_id)` |
+| Écriture du grand livre | `marketplace.Entry.Key` | `ledger_entries.key` |
+| Reversement | `PayoutRequest.Reference` | `payouts.reference` |
+| Facture d'abonnement | `billing.Reference(id, epoch, période)` = `sub_<id>_<epoch>_<n>` | via `CheckoutRequest.Reference` |
+
+`Event.ID` par provider : Wave = id de l'événement ; PayDunya = `<token>:<statut>` (l'IPN n'a pas d'id) ; Stripe = id `evt_...` ; Adyen = `<pspReference>:<eventCode>:<success>`.
+Clés côté provider : Wave dérive un UUID de `Reference` (`sha256("pay/wave/payout/"+ref)`) ; Stripe utilise `pay-payout-<Reference>` ; Adyen `pay-capture:<Reference>` et `pay-void:<Reference>` (bornées à 64 caractères par sha256 hex si plus longues) ; PayDunya n'en a aucune.
+
+### 4.7 Corrélation : quel champ identifie quoi
+
+| Provider | `Checkout.ID` | `Payment.ID` | `Payment.Reference` | `Payment.TransactionID` |
+|---|---|---|---|---|
+| Wave | `cos-...` | `cos-...` | `client_reference` (peut manquer sur `payment.failed`) | `transaction_id` |
+| PayDunya | token de facture | token | `custom_data.pay_reference` | vide |
+| Stripe | `cs_...` | `cs_...` | `client_reference_id` | PaymentIntent `pi_...` (et sur `refund.*`/`dispute.*`, vide `Reference`) |
+| Adyen | id du lien `PL...` | **PSP reference** (événements) | `merchantReference` | PSP reference ; pour capture/annulation/remboursement/litige = `originalReference` |
+
+À retenir : pour Adyen, `Checkout.ID` (id du lien) ≠ `Payment.ID` (PSP reference) ; corrèle les événements via `Payment.Reference`, puis stocke `TransactionID`. Pour `refund.*` / `dispute.*`, corrèle toujours via `Payment.TransactionID` (stocké à `payment.succeeded`).
+
+## 5. Le cœur : routeur, webhooks, interfaces de capacités
+
+### 5.1 Interfaces de capacités
+
+Un provider implémente `pay.Provider` (`Name`, `CreateCheckout`, `GetPayment`, `ParseWebhook`) et, selon ce qu'il sait faire, des interfaces optionnelles détectées par assertion de type : `if rf, ok := p.(pay.Refunder); ok { ... }`.
+
+| Interface | Méthode | Wave | PayDunya | Stripe | Adyen |
+|---|---|---|---|---|---|
+| `Refunder` | `Refund(ctx, paymentID, *Money)` | total seulement | – | ✓ | ✓ (PSP reference) |
+| `Expirer` | `Expire(ctx, id)` | ✓ | – | ✓ | ✓ (lien) |
+| `ReferenceFinder` | `FindByReference` | ✓ | – | – | – |
+| `NativeSplitter` | `CanSplit(splits)` | – | – | ✓ (un vendeur) | ✓ (plusieurs) |
+| `Payouter` | `Payout`, `GetPayout` | ✓ | ✓ (sans `GetPayout`) | ✓ (transferts) | – |
+| `PayoutFinder` | `FindPayoutByReference` | ✓ | – | – | – |
+| `Capturer` | `Capture(ctx, CaptureRequest)` | – | – | – | ✓ |
+| `Voider` | `Void(ctx, paymentID, reference)` | – | – | – | ✓ |
+| `BatchParser` | `ParseWebhookBatch` (plusieurs événements) | – | – | – | ✓ |
+| `WebhookResponder` | `WebhookAck()` (corps de réponse imposé) | – | – | – | ✓ (`[accepted]`) |
+
+### 5.2 Router
+
+`pay.NewRouter(providers...)`, puis `.Route(match, providerNames...)` et `.Default(providerNames...)`. `pay.Currency("XOF", "EUR")` fournit un `match` par devise. `router.Provider(name)` retrouve un provider (pour `GetPayment`, `Refund`, webhooks...).
+
+`router.CreateCheckout(ctx, req)` :
+1. valide la requête (`Validate`, y compris la cohérence des `Splits`) ;
+2. évalue les règles dans l'ordre : la **première qui matche** gagne ;
+3. essaie ses providers dans l'ordre ; passe au suivant **uniquement** sur une `*pay.Error` `Retryable` (réseau, 429, 5xx) tant que le `ctx` est vivant ; toute autre erreur est renvoyée telle quelle (pas de masquage par un fallback) ;
+4. si `req.Splits` est non vide, saute les providers qui ne sont pas `NativeSplitter` ou pour qui `CanSplit` est faux (compté comme `ErrUnsupported`) ;
+5. aucune règle ne matche → `pay.ErrNoProvider`.
+
+Multi-tenant : crée un `Router` par tenant avec les credentials du marchand, et garde-le en cache côté app.
+
+### 5.3 WebhookHandler
+
+`pay.WebhookHandler{Resolve, OnEvent, MaxBody, Logger}` est un `http.Handler` unique pour tous les providers (`POST /webhooks/{provider}`).
+
+| Situation | Réponse |
+|---|---|
+| méthode ≠ POST | 405 |
+| corps > `MaxBody` (défaut 1 Mio) | 413 |
+| `Resolve` échoue (provider inconnu) | 404 |
+| `ErrInvalidSignature` | 401 |
+| `ErrIgnoredEvent` | 200 (avec `[accepted]` pour Adyen) |
+| `ErrTemporary` | 503 |
+| autre erreur de parsing | 400 |
+| `OnEvent` renvoie une erreur | 500 (le provider rejoue) ; pour un lot, les événements suivants ne sont pas traités et le tout sera rejoué |
+| succès | 200 (avec `[accepted]` pour Adyen) |
+
+`OnEvent` doit être **rapide** (Wave exige une réponse en moins de 5 s) et **idempotent** (voir 4.6). Si le provider implémente `BatchParser` (Adyen), `OnEvent` est appelé pour chaque événement de la requête, dans l'ordre.
+
+Référence complète de l'API du cœur : annexe A.1.
+
+## 6. Providers
+
+### 6.0 Choisir et comparer
+
+| | Wave | PayDunya | Stripe | Adyen |
+|---|---|---|---|---|
+| Devises acceptées par l'adapter | celles de Wave (XOF…) | **XOF seulement** | toutes celles de Stripe | toutes celles d'Adyen (à vérifier : XOF ?) |
+| Checkout | session hébergée | facture hébergée | Checkout Session | Pay by Link |
+| Remboursement | total seulement | non | total ou partiel | total (refund-or-cancel) ou partiel |
+| Split dans le paiement | non | non | un vendeur (destination charge) | plusieurs vendeurs (Platforms) |
+| Reversement après encaissement | Payout (idempotent) | PER (non idempotent) | transferts Connect (idempotent) | non |
+| Capture manuelle | non | non | non | oui |
+| Événements remboursement/litige | non | non | oui | oui |
+| Authenticité webhook | HMAC `Wave-Signature` ou secret partagé | hash statique + re-vérification `confirm` | `Stripe-Signature` | HMAC par notification + Basic auth optionnel |
+
+`Refund(paymentID, amount)` n'attend pas le même identifiant partout :
+
+| Provider | `paymentID` | `amount` |
+|---|---|---|
+| Wave | id du checkout (`cos-...`) | `nil` obligatoire, sinon `ErrUnsupported` (remboursement total uniquement) |
+| Stripe | id de la Checkout Session (`cs_...`) ; l'adapter retrouve le PaymentIntent | `nil` = total ; sinon la devise doit être celle du paiement |
+| Adyen | **PSP reference** (`Payment.TransactionID`) | `nil` = « refund or cancel » total ; sinon remboursement partiel d'un paiement capturé. Asynchrone |
+
+### 6.1 Wave
+
+API REST directe, stdlib uniquement (Wave n'a pas de SDK Go officiel). Endpoints utilisés : `POST /v1/checkout/sessions`, `GET /v1/checkout/sessions/{id}`, `GET /v1/checkout/sessions/search`, `POST .../refund`, `POST .../expire`, `POST /v1/payout`, `GET /v1/payout/{id}`, `GET /v1/payouts/search`.
+
+`CheckoutRequest` → Wave : `Reference` → `client_reference` ; `Amount` → `amount` (chaîne décimale) + `currency` ; `SuccessURL` → `success_url` et `CancelURL` → `error_url` (**https obligatoire**) ; `RestrictToPhone` → `restrict_payer_mobile`. Ignorés : `Description`, `Metadata`, `IdempotencyKey`, `CustomerEmail`. `Splits` non vide → `ErrUnsupported`. Redirige dans le **navigateur**, jamais en webview.
+
+Authenticité du webhook (détectée d'après les en-têtes) : soit `Wave-Signature: t=<timestamp>,v1=<hmac>` avec `hmac = HMAC-SHA256(secret, timestamp + corps brut)` en hexadécimal (tolérance d'horloge 5 min par défaut ; plusieurs `v1` acceptés pendant une rotation de secret), soit `Authorization: Bearer <secret partagé>` (comparaison à temps constant). Avec `SigningSecret`, les requêtes sortantes sont aussi signées.
+
+| Événement Wave | → `Event.Type` | Notes |
+|---|---|---|
+| `checkout.session.completed` | `payment.succeeded` | `PaidAt` = `when_completed`, `TransactionID` = `transaction_id` |
+| `checkout.session.payment_failed` | `payment.failed` | statut reste `pending` ; `Amount` et `Reference` peuvent être absents ; `FailureCode/Message` = `last_payment_error` |
+| `merchant.payment_received`, `b2b.*`, `remittance.*`, test | ignoré (`ErrIgnoredEvent`) | |
+
+Statut via `GetPayment` : `payment_status=succeeded` → `succeeded` ; sinon `checkout_status=expired` → `expired` ; `payment_status=cancelled` → `failed` ; sinon `pending`.
+
+Pièges :
+- **Aucun webhook à l'expiration d'un checkout**, et des événements peuvent être perdus, doublés ou désordonnés : garde un job de **réconciliation** qui relit les paiements `pending` avec `GetPayment` (ou `FindByReference`).
+- La page `success_url` ne prouve pas le paiement.
+- Réponse webhook attendue en moins de 5 s.
+- `Refund` : total seulement. `Expire` : erreur si le checkout est déjà complété ou expiré.
+
+**Reversements (Payout API)** : `Payout(ctx, PayoutRequest)` → `POST /v1/payout`. Le bénéficiaire reçoit exactement `Amount` ; **Wave prélève ses frais EN PLUS sur ton solde** (`Payout.Fee`). `Recipient.Account` doit être un numéro E.164 (`+221...`) du même pays que ton wallet. `Description` est tronquée à 40 caractères. Idempotent : la clé d'idempotence est dérivée de `Reference`, donc un retry après timeout ne paie pas deux fois. L'API est synchrone avec un statut `processing` possible ; statuts : `processing` → `pending`, `succeeded`, `failed` (`reversed` n'est pas documenté mais est traduit). **Wave n'a AUCUN webhook de reversement** : sa liste d'événements ne contient que checkout, B2B/merchant reçus et remittance. Suis un reversement par `GetPayout`, `FindPayoutByReference`, `marketplace.WaitForPayout` et `marketplace.ReconcilePayouts` (section 7.6).
+
+### 6.2 PayDunya
+
+API REST directe, stdlib uniquement. Endpoints : `/api/v1/checkout-invoice/create`, `/checkout-invoice/confirm/{token}`, `/direct-pay/credit-account` ; `Config.Sandbox` bascule sur `/sandbox-api/v1`. Authentification par trois en-têtes (`PAYDUNYA-MASTER-KEY`, `PAYDUNYA-PRIVATE-KEY`, `PAYDUNYA-TOKEN`). Succès = `response_code == "00"`, quel que soit le statut HTTP.
+
+`CheckoutRequest` → PayDunya : **XOF uniquement** (sinon erreur). `Reference` → `custom_data.pay_reference` (PayDunya n'a pas de champ référence) ; `Metadata` → `custom_data` ; `Description` → `invoice.description` ; `CustomerEmail` → `invoice.customer.email` ; `SuccessURL` → `actions.return_url` (PayDunya ajoute `?token=...`) ; `CancelURL` → `actions.cancel_url` ; `Config.CallbackURL` → `actions.callback_url` (endpoint IPN) ; `Config.StoreName` → `store.name` (obligatoire). Ignorés : `RestrictToPhone`, `IdempotencyKey`. `Splits` → `ErrUnsupported`. Pas de date d'expiration renvoyée (PayDunya annule seul une facture impayée après 24 h).
+
+**IPN (webhook)** : `POST application/x-www-form-urlencoded`, clés `data[...]`, **sans identifiant d'événement et sans vraie signature**. Il contient `data[hash]` = SHA-512 hexadécimal de ta clé maître : une valeur **statique**, rejouable si elle fuite. Par défaut l'adapter vérifie le hash (comparaison à temps constant, insensible à la casse), puis **relit la facture via `confirm`** et ne croit que cette réponse (un IPN forgé avec un hash fuité et un faux statut est donc écarté). `Config.SkipIPNConfirm` désactive cette re-vérification (déconseillé). Si `confirm` est injoignable (timeout `ConfirmTimeout`, défaut 4 s) : `ErrTemporary` → 503. `Event.ID` = `<token>:<statut>`.
+
+| Statut PayDunya | → `Event.Type` | `Payment.Status` |
+|---|---|---|
+| `completed` | `payment.succeeded` | `succeeded` |
+| `cancelled` / `canceled` | `payment.expired` | `expired` |
+| `failed` | `payment.failed` (tentative) | `pending` |
+| `pending` | ignoré | |
+
+Via `GetPayment` : même table (`failed` et `pending` donnent `pending`). `Payment.TransactionID` est vide. Pas d'API de remboursement ni de recherche par référence dans la doc : ni `Refunder` ni `ReferenceFinder`.
+
+**Redistribution (PER)** : `Payout` → `POST /direct-pay/credit-account` avec `account_alias` (email ou numéro du compte PayDunya du bénéficiaire) et `amount` (XOF). Gratuit et immédiat. Prérequis : activer « Paiement Et Redistribution » dans la configuration de l'application PayDunya. **Aucune clé d'idempotence** : réserve la `Reference` en base avant l'appel ; sur timeout/5xx l'erreur est non retryable et enveloppe `pay.ErrAmbiguous` (ne rejoue pas, vérifie le tableau de bord). Un refus explicite (`response_code` ≠ `00`) n'est PAS ambigu : corrige et rejoue. `GetPayout` renvoie `ErrUnsupported`.
+
+### 6.3 Stripe
+
+SDK officiel `stripe-go/v87`, module séparé. Checkout Session en mode `payment`.
+
+`CheckoutRequest` → Stripe : `Reference` → `client_reference_id` ; `Amount` → ligne `price_data` (devise en minuscules, `unit_amount`) dont le nom produit est `Description` (sinon `Reference`) ; `Metadata` + `pay_reference` posés sur la session ET sur `payment_intent_data.metadata` ; `CustomerEmail` ; `IdempotencyKey` → en-tête d'idempotence Stripe.
+
+Authenticité : `Stripe-Signature` (tolérance 5 min par défaut ; l'incompatibilité de version d'API du compte est ignorée, seuls des champs stables sont lus).
+
+| Événement Stripe | → `Event.Type` | Notes |
+|---|---|---|
+| `checkout.session.completed` avec `payment_status` `paid` ou `no_payment_required` | `payment.succeeded` | `TransactionID` = PaymentIntent |
+| `checkout.session.completed` non payé (moyen asynchrone) | ignoré | on attend `async_payment_succeeded` |
+| `checkout.session.async_payment_succeeded` | `payment.succeeded` | |
+| `checkout.session.async_payment_failed` | `payment.failed` | tentative, statut `pending` |
+| `checkout.session.expired` | `payment.expired` | |
+| `refund.created`, `refund.updated` | `refund.succeeded` (statut `succeeded`) / `refund.failed` (`failed`, `canceled`) | `pending` ignoré ; **déduplique sur `Refund.ID`** (plusieurs événements par remboursement) |
+| `charge.dispute.created` | `dispute.opened` | `FundsWithdrawn` vrai sauf statut `warning_*` (simple demande d'information) ; `RespondBy` = `evidence_details.due_by` |
+| `charge.dispute.closed` | `dispute.won` / `dispute.lost` | `warning_closed` et autres ignorés |
+
+Pour `refund.*` et `dispute.*`, `Payment.TransactionID` = PaymentIntent (sinon id du charge) et `Payment.Reference` est vide.
+
+**Split natif** : `CanSplit` est vrai pour **un seul vendeur** (+ au plus une part plateforme) : destination charge avec `transfer_data[destination]` = `Account` du vendeur et `application_fee_amount` = part plateforme. Prérequis : compte connecté Stripe Connect (`acct_...`) ; vérifie que Connect est disponible dans le pays de tes vendeurs. **Plusieurs vendeurs** : pas de split natif, utilise `Payout` (transferts « separate charges and transfers »). `Payout` : `Recipient.Account` doit commencer par `acct_` ; `Metadata["transfer_group"]` renseigne le groupe de transfert ; clé d'idempotence `pay-payout-<Reference>` ; transfert immédiat (`reversed` → `PayoutReversed`).
+
+```go
+func ExampleNew() {
+	client, err := stripe.New(stripe.Config{
+		SecretKey:     os.Getenv("STRIPE_SECRET_KEY"),     // sk_live_... / sk_test_...
+		WebhookSecret: os.Getenv("STRIPE_WEBHOOK_SECRET"), // whsec_... du endpoint /webhooks/stripe
+	})
+	if err != nil {
+		panic(err)
+	}
+	_ = pay.NewRouter(client).Route(pay.Currency("EUR", "USD"), "stripe")
+}
+```
+
+```go
+// Split natif Stripe : UN vendeur (compte connecté acct_...) + ta commission (application fee).
+// Plusieurs vendeurs : CanSplit renvoie false, utilise Payout (transferts) après encaissement.
+func ExampleClient_CanSplit() {
+	client, _ := stripe.New(stripe.Config{SecretKey: "sk_test_x", WebhookSecret: "whsec_x"})
+	req := pay.CheckoutRequest{
+		Reference:  "order-42",
+		Amount:     pay.EUR(10000),
+		SuccessURL: "https://shop.example/ok",
+		CancelURL:  "https://shop.example/ko",
+		Splits: []pay.Split{
+			{Role: pay.SplitSeller, Account: "acct_1Seller", Amount: pay.EUR(9000)},
+			{Role: pay.SplitPlatform, Amount: pay.EUR(1000)}, // → application_fee_amount
+		},
+	}
+	if client.CanSplit(req.Splits) {
+		_, _ = client.CreateCheckout(context.Background(), req)
+	}
+}
+```
+
+```go
+// Transfert vers un compte connecté ("separate charges and transfers"), idempotent via Reference.
+func ExampleClient_Payout() {
+	client, _ := stripe.New(stripe.Config{SecretKey: "sk_test_x", WebhookSecret: "whsec_x"})
+	_, _ = client.Payout(context.Background(), pay.PayoutRequest{
+		Reference:   "po:order-42:seller1",
+		Amount:      pay.EUR(5000),
+		Recipient:   pay.Recipient{Account: "acct_1Seller"},
+		Description: "Commande order-42",
+		Metadata:    map[string]string{"transfer_group": "order-42"},
+	})
+}
+```
+
+### 6.4 Adyen
+
+SDK officiel `adyen-go-api-library/v21` (Checkout API v71), module séparé. Flux **Pay by Link** (`POST /paymentLinks`) : page de paiement hébergée par Adyen, comme les autres.
+
+`CheckoutRequest` → Adyen : `Reference` → `reference` ; `Amount` ; `SuccessURL` → `returnUrl` ; `Description`, `CustomerEmail` → `shopperEmail`, `Metadata` ; `Config.LinkTTL` → `expiresAt` (défaut Adyen 24 h, max 70 jours) ; `Config.ManualCapture` → `manualCapture` ; `Splits` → `splits` ; `IdempotencyKey` → en-tête (bornée à 64 caractères). **`CancelURL` est ignoré** (Adyen n'a qu'un `returnUrl`, appelé quel que soit le résultat : lis le statut côté serveur). `RestrictToPhone` ignoré.
+
+Configuration : `Live: true` exige `LiveURLPrefix` (Customer Area → Developers → API URLs). `HMACKey` est la clé du webhook **en hexadécimal**. `WebhookUsername/Password` ajoutent un Basic auth. L'adapter fournit toujours son propre `http.Client` (le SDK modifierait sinon `http.DefaultClient`). `Name` renomme le provider (défaut `adyen`).
+
+**Webhooks** :
+- Réponse **`[accepted]` obligatoire** sur chaque notification, y compris celles ignorées, sinon Adyen rejoue puis désactive l'endpoint : `WebhookHandler` le fait via `WebhookResponder`.
+- Une requête peut contenir **plusieurs événements** : `ParseWebhookBatch` (`BatchParser`). `ParseWebhook` seul échoue si la requête en contient plusieurs.
+- Authenticité : HMAC-SHA256 par notification (`additionalData.hmacSignature`) sur `pspReference:originalReference:merchantAccountCode:merchantReference:montant:devise:eventCode:success`. **Chaque** notification du lot est vérifiée avant tout traitement, y compris celles qu'on ignore.
+- Pas de webhook à l'expiration d'un lien : réconcilie avec `GetPayment`.
+
+| Notification Adyen | → `Event.Type` | Notes |
+|---|---|---|
+| `AUTHORISATION` `success=true`, capture auto | `payment.succeeded` | `ID` = `TransactionID` = PSP reference ; `Reference` = `merchantReference` |
+| `AUTHORISATION` `success=true`, `ManualCapture` | `payment.authorized` | fonds **réservés**, rien d'encaissé |
+| `AUTHORISATION` `success=false` | `payment.failed` (tentative) | `FailureCode` `refused`, `FailureMessage` = `reason` |
+| `CAPTURE` `success=true` (seulement avec `ManualCapture`) | `payment.succeeded` | paiement désigné par `originalReference` |
+| `CAPTURE` `success=false`, `CAPTURE_FAILED` | `payment.capture_failed` | peut suivre un `CAPTURE` réussi ; Adyen retente seul les échecs techniques (jusqu'à ~10 jours ouvrés) ; statut inchangé |
+| `CANCELLATION` `success=true` | `payment.canceled` | |
+| `EXPIRE` | `payment.expired` | la part non capturée de l'autorisation a expiré |
+| `REFUND`, `REFUND_FAILED` | `refund.succeeded` / `refund.failed` | `Refund.ID` = PSP reference du remboursement ; `TransactionID` = `originalReference` |
+| `CANCEL_OR_REFUND` | `refund.*` si `additionalData["modification.action"]=="refund"`, `payment.canceled` si `"cancel"` | action absente ou inconnue → **ignoré** (rien n'est deviné ; clé non vérifiée sur un compte réel) |
+| `NOTIFICATION_OF_CHARGEBACK` | `dispute.opened` | `FundsWithdrawn` faux |
+| `CHARGEBACK` | `dispute.opened` | `FundsWithdrawn` = `success` |
+| `CHARGEBACK_REVERSED` `success=true` | `dispute.won` | |
+| `SECOND_CHARGEBACK` | `dispute.lost` | |
+| autres (`REPORT_AVAILABLE`…) | ignoré | |
+
+`Dispute.ID` = PSP reference du paiement d'origine (Adyen n'a pas d'id de litige stable entre ces événements). Un `CAPTURE` en mode capture automatique est ignoré (il doublonnerait `payment.succeeded`).
+
+**Capture manuelle** : `ManualCapture: true` crée les liens avec `manualCapture=true`. Le client paie, les fonds sont **réservés** (`payment.authorized`, statut `authorized`) ; seul le webhook `CAPTURE` (à activer dans Customer Area → Webhooks) donne `payment.succeeded`. `Capture(ctx, CaptureRequest{PaymentID: <PSP reference>, Amount, Reference})` : **`Amount` obligatoire** (Adyen n'accepte pas de capture sans montant ; deviner le total capturerait le mauvais) ; `Reference` = clé d'idempotence ; une capture **partielle annule le reste** de l'autorisation, sauf captures partielles multiples activées sur ton compte. `Void(ctx, pspReference, reference)` annule l'autorisation (Adyen ne l'autorise que pour la capture manuelle ou différée). Les deux sont asynchrones (confirmés par webhook). Pour mélanger automatique et manuel, crée **deux clients** avec des `Name` différents et un endpoint webhook chacun.
+
+**Splits** (Adyen for Platforms) : seller → type `BalanceAccount` avec `account` = balance account id ; plateforme → type `Commission` sans compte ; `Reference` de chaque part répétée. `CanSplit` est vrai dès qu'il y a au moins un vendeur avec un compte. **Non testé contre un compte Adyen for Platforms** : valide les types de split et la prise en charge des frais (`PaymentFee`).
+
+```go
+// Deux clients dans le même routeur : capture automatique et capture manuelle.
+// Chacun a son endpoint webhook (/webhooks/adyen, /webhooks/adyen-manual) et sa clé HMAC.
+func ExampleNew() {
+	auto, err := adyen.New(adyen.Config{
+		APIKey:          os.Getenv("ADYEN_API_KEY"),
+		MerchantAccount: "MaBoutiqueECOM",
+		HMACKey:         os.Getenv("ADYEN_HMAC_KEY"), // hexadécimal, Customer Area → Webhooks → Security
+		// Live: true, LiveURLPrefix: "1797a841fbb37ca7-AdyenDemo", // production : préfixe de Customer Area → API URLs
+	})
+	if err != nil {
+		panic(err)
+	}
+	manual, err := adyen.New(adyen.Config{
+		APIKey:          os.Getenv("ADYEN_API_KEY"),
+		MerchantAccount: "MaBoutiqueECOM",
+		HMACKey:         os.Getenv("ADYEN_HMAC_KEY_MANUAL"),
+		ManualCapture:   true,
+		Name:            "adyen-manual",
+	})
+	if err != nil {
+		panic(err)
+	}
+	_ = pay.NewRouter(auto, manual)
+}
+```
+
+```go
+// Capture manuelle : payment.authorized (fonds réservés) → tu vérifies stock/fraude → Capture ou Void.
+// Le résultat arrive par webhook : CAPTURE → payment.succeeded, CANCELLATION → payment.canceled.
+func ExampleClient_Capture() {
+	client, _ := adyen.New(adyen.Config{APIKey: "k", MerchantAccount: "m", HMACKey: "00", ManualCapture: true})
+	ctx := context.Background()
+
+	// e est l'événement payment.authorized reçu plus tôt ; tu as stocké e.Payment.TransactionID (PSP reference)
+	pspReference := "8535"
+
+	// OK : encaisse. Le montant est OBLIGATOIRE ; une capture partielle annule le reste de l'autorisation.
+	_ = client.Capture(ctx, pay.CaptureRequest{
+		PaymentID: pspReference,
+		Amount:    pay.EUR(5000),
+		Reference: "capture:order-44", // idempotence : rejouer ne capture pas deux fois
+	})
+
+	// ou refus : libère les fonds du client
+	_ = client.Void(ctx, pspReference, "void:order-44")
+}
+```
+
+```go
+// Splits natifs Adyen for Platforms : plusieurs vendeurs (balance accounts) + commission.
+func ExampleClient_CanSplit() {
+	client, _ := adyen.New(adyen.Config{APIKey: "k", MerchantAccount: "m", HMACKey: "00"})
+	req := pay.CheckoutRequest{
+		Reference:  "order-45",
+		Amount:     pay.EUR(10000),
+		SuccessURL: "https://shop.example/ok",
+		CancelURL:  "https://shop.example/ko", // ignoré : Adyen n'a qu'un returnUrl
+		Splits: []pay.Split{
+			{Role: pay.SplitSeller, Account: "BA_seller1", Amount: pay.EUR(5000), Reference: "line-1"},
+			{Role: pay.SplitSeller, Account: "BA_seller2", Amount: pay.EUR(4000), Reference: "line-2"},
+			{Role: pay.SplitPlatform, Amount: pay.EUR(1000), Reference: "fee-1"}, // type "Commission"
+		},
+	}
+	if client.CanSplit(req.Splits) {
+		_, _ = client.CreateCheckout(context.Background(), req)
+	}
+}
+```
+
+Références complètes des `Config` et des méthodes : annexes A.5 à A.8.
+
+## 7. Marketplace : commissions, répartition, grand livre
+
+Package `github.com/noobmaisfier/pay/marketplace`. **Pur** : aucun appel réseau ni base de données. Tu persistes les `Entry` et les `Plan` avec tes requêtes qlx.
+
+### 7.1 Modèle
+
+- `Seller{ID, Rule, Accounts map[providerName]string, Name}` : `Accounts` donne l'identifiant du bénéficiaire **chez chaque provider** (Stripe `acct_...`, Adyen balance account id, Wave numéro E.164, PayDunya alias de compte).
+- `Order{Reference, Lines []Line{SellerID, Amount}}` : une commande peut avoir plusieurs vendeurs, une seule devise.
+- `Rule{Rate, Fixed, Min, Max}` : `Rate` en **points de base** (1000 = 10 %), `Fixed` en unités minimales.
+
+### 7.2 Commission
+
+`Rule.Fee(gross) = round_half_up(gross × Rate / 10000) + Fixed`, puis borné par `Min` et `Max` (0 = pas de borne), puis **jamais supérieur au brut**. Calcul en entiers, sans débordement. `marketplace.Split(order, rule)` applique la règle au brut **total** du vendeur dans la commande (le `Fixed` n'est compté qu'une fois par vendeur) et renvoie des `Share{SellerID, Gross, Fee, Net}` triées par identifiant de vendeur, avec `Gross = Fee + Net`.
+`marketplace.Allocate(total, weights)` répartit un total au prorata par la méthode du **plus fort reste** : la somme du résultat vaut exactement `total`.
+
+### 7.3 Choisir le mode : `Prepare`
+
+`marketplace.Prepare(order, sellers, collectProvider, Options)` renvoie un `Plan{Mode, Total, Shares, Splits, Transfers}` :
+1. **`ModeNative`** si le provider qui encaisse est `NativeSplitter`, que `CanSplit` est vrai pour ces parts et que chaque vendeur a un compte chez lui : `plan.Splits` va dans `CheckoutRequest.Splits` (un split par vendeur au net + une part `platform` = somme des commissions). Les vendeurs dont le net est zéro n'ont pas de split.
+2. Sinon **`ModeAfterCharge`** : la plateforme encaisse tout, puis reverse chaque vendeur avec un `Payouter` (`Options.PayoutProvider`, défaut = le provider qui encaisse ; on peut encaisser par carte et payer en mobile money). `plan.Transfers` contient un `PayoutRequest` par vendeur, de référence **déterministe `po:<orderRef>:<sellerID>`**.
+3. Sinon **`marketplace.ErrNoSettlement`** : aucun moyen de payer un vendeur (provider sans split ni payout, ou vendeur sans compte chez le provider qui paie). N'encaisse pas : mieux vaut refuser que perdre la part d'un vendeur.
+`Options.ForceAfterCharge` ignore le natif. `Options.Description` est la description des reversements (≤ 40 caractères pour Wave).
+
+### 7.4 Exécuter les reversements : `Execute`
+
+`marketplace.Execute(ctx, plan, providers, claim)` parcourt `plan.Transfers`. Pour chacun, il appelle `claim(ctx, reference)` **avant** de payer :
+- `(true, nil)` : tu as réservé cette référence (`INSERT ... ON CONFLICT DO NOTHING` a inséré une ligne) → il paie ;
+- `(false, nil)` : déjà réservée par un autre passage → `Result.Skipped`.
+
+C'est ta barrière contre le double paiement (indispensable pour PayDunya, qui n'a pas d'idempotence). Une erreur sur un vendeur n'arrête pas les autres ; `Result{Transfer, Payout, Skipped, Err}`. `errors.Is(r.Err, pay.ErrAmbiguous)` = issue inconnue : ne rejoue pas.
+
+### 7.5 Grand livre
+
+`Entry{Key, Account, Kind, Amount (signé), Ref, At}`. `Key` est déterministe : mets-la sous `UNIQUE` ; un webhook rejoué ou un recalcul n'écrit jamais deux fois la même écriture. Comptes : `marketplace.PlatformAccount` (`"platform"`) et `marketplace.SellerAccount(id)` (`"seller:<id>"`). Solde positif = ce que la plateforme doit au vendeur.
+
+| Fonction | Quand | Écritures (compte, signe) | Clé |
+|---|---|---|---|
+| `SaleEntries(orderRef, shares, at)` | `payment.succeeded` | vendeur `+Net` ; plateforme `+Fee` (si > 0) | `sale:<order>:<seller>`, `fee:<order>:<seller>` |
+| `RefundEntries(orderRef, refundID, shares, refund, policy, at)` | `refund.succeeded` | vendeur `−(part − commissionRendue)` ; plateforme `−commissionRendue` | `refund:<refundID>:<seller>`, `refund_fee:<refundID>:<seller>` |
+| `DisputeEntries(orderRef, disputeID, shares, amount, providerFee, at)` | `dispute.opened` avec `FundsWithdrawn` | vendeur `−(part du montant + part des frais)` ; la plateforme n'encaisse rien | `dispute:<id>:<seller>` |
+| `DisputeWonEntries(...)` (mêmes arguments) | `dispute.won` | vendeur `+` exactement ce qu'avait repris `DisputeEntries` | `dispute_won:<id>:<seller>` |
+| `PayoutEntry(payoutRef, sellerID, amount, at)` | reversement créé (réussi OU en cours) | vendeur `−amount` | `payout:<ref>` |
+| `PayoutReversedEntry(...)` | reversement échoué/annulé | vendeur `+amount` | `payout_reversed:<ref>` |
+
+Remboursement et litige sont **répartis entre vendeurs au prorata de leur brut** (plus fort reste : somme exacte). Politique de commission au remboursement (`RefundPolicy`) : `FeeRefundedProportionally` (défaut) rend `round(fee × remboursement / brut)` ; `FeeKept` ne rend rien (le vendeur supporte tout) ; `FeeRefunded` rend la commission en premier, jusqu'à concurrence du remboursement. Débit du vendeur = part du remboursement − commission rendue.
+
+Exemple chiffré. Commande : s2 6000 F, s1 3000 F + 1000 F ; règle 10 % + 100 F fixes par vendeur. Parts : s1 brut 4000, commission 500 (400 + 100), net 3500 ; s2 brut 6000, commission 700, net 5300. En natif : splits `s1 3500`, `s2 5300`, `platform 1200`. Remboursement de 2000 F (`FeeRefundedProportionally`) : réparti 800 / 1200 au prorata ; commission rendue 100 / 140 ; écritures `seller:s1 −700`, `seller:s2 −1060`, `platform −100`, `platform −140`, soit exactement 2000 retirés du grand livre.
+
+`marketplace.Balance(entries, currency)` additionne par compte (en SQL : `SUM(amount) ... GROUP BY account`). `marketplace.Available(entries, account, currency, now, hold)` : les **crédits** ne comptent qu'après le délai `hold` (absorbe remboursements et litiges), les **débits** comptent tout de suite ; jamais négatif. `marketplace.ScheduledPayout(sellerID, account, periodKey, available, minimum)` prépare un reversement périodique (`po:<seller>:<periodKey>`, ex. `2026-W50`) si le disponible atteint le minimum : regrouper réduit les frais Wave.
+
+### 7.6 Réconciliation et attente des reversements
+
+Wave n'ayant pas de webhook de reversement, deux outils :
+- `marketplace.WaitForPayout(ctx, payouter, id, WaitOptions)` : relit jusqu'à un état terminal, juste après `Payout` quand le statut est `pending` (Wave « processing »). Défauts : pause 1 s ×1,5 jusqu'à 5 s, délai total 30 s. Une panne passagère est tolérée. Délai dépassé → dernier état + `marketplace.ErrStillPending` (pas un échec : confie-le à `ReconcilePayouts`).
+- `marketplace.ReconcilePayouts(ctx, providers, records)` : à appeler depuis un cron sur les reversements `reserved`, `pending` ou `ambiguous`. Cherche par id (`GetPayout`) si `ProviderPayoutID` est connu, sinon par `FindPayoutByReference`.
+
+| Verdict | Sens | Action |
+|---|---|---|
+| `succeeded` | l'argent est parti | marque `succeeded` |
+| `failed` | pas parti, ou annulé | marque `failed` ET recrédite le vendeur (`PayoutReversedEntry`) |
+| `pending` | toujours en cours | relis plus tard |
+| `not_found` | le provider ne connaît pas cette référence | sur Wave/Stripe, rejoue le MÊME `PayoutRequest` sans risque (idempotent) ; sur PayDunya, vérifie à la main |
+| `unknown` | relecture impossible (PayDunya sans `GetPayout`, erreur réseau) | `Reconciliation.Err` explique ; vérifie à la main |
+
+`Reconciliation.Duplicate` vrai = **plusieurs** reversements vivants pour la même référence : l'argent a peut-être été versé deux fois, alerte un humain.
+
+Extraits de code des flux marketplace : section 10.
+
+## 8. Abonnements
+
+Package `github.com/noobmaisfier/pay/billing`. **Pur** : aucune horloge cachée (tu passes `now`), pas de base, pas de réseau.
+
+### 8.1 Modèle
+
+Pensé pour Wave, PayDunya et Adyen Pay by Link, qui n'ont **pas de prélèvement automatique** : chaque période est une **facture payée par un lien**, émise quelques jours avant l'échéance et relancée si besoin. Ton app charge la `Subscription`, appelle `Evaluate(now, policy)`, exécute les `Action` renvoyées et sauvegarde le résultat. `Subscription` est une valeur : les fonctions la renvoient modifiée.
+
+- `Plan{ID, Name, Price, Interval (day|week|month|year), Every, TrialDays}`.
+- Statuts : `incomplete` (première facture en attente, sans essai), `trialing`, `active`, `past_due`, `expired` (accès coupé), `canceled`.
+- **Périodes ancrées** : `PeriodStart(n)` se calcule depuis `Anchor`, jamais de période en période, donc pas de dérive (31 janvier + 1 mois = 28 février, mais + 2 mois = 31 mars ; 29 février + 1 an = 28 février, + 4 ans = 29 février).
+- **Référence de facture** : `billing.Reference(subID, epoch, période)` = `sub_<id>_<epoch>_<n>` (alphanumérique + underscores, acceptée par tous les providers). `billing.ParseReference(ref)` la décode (`ok=false` si ce n'est pas un abonnement : c'est ainsi que `OnEvent` distingue commande et abonnement).
+- `Epoch` numérote les **phases** du calendrier : +1 à chaque `Reactivate` et à chaque changement de plan qui redémarre le calendrier ; il rend les références uniques même quand les périodes repartent de zéro.
+- `PaidThrough()` = fin de la couverture payée (`Carry` tant que la première période d'une nouvelle phase n'est pas payée ; zéro si jamais payé).
+
+### 8.2 `Evaluate` : ce qui se passe à chaque passage
+
+Idempotent : un second appel au même `now` ne renvoie aucune action. Rattrape un cron en panne.
+
+| Situation | Effet | Action |
+|---|---|---|
+| `canceled` ou `expired` | rien | – |
+| changement de plan immédiat impayé depuis plus de `ChangeTTL` | `Pending` abandonné | `ActionChangeExpired` |
+| annulation programmée et fin de couverture atteinte | `canceled` | – |
+| essai en cours | `trialing` ; la facture de la période 0 est émise à `TrialEnd − InvoiceLead` (une fois) | `ActionIssueInvoice` |
+| couverture payée en cours | `active` ; à `PaidThrough − InvoiceLead`, émet la facture suivante (sauf annulation programmée) ; un changement de plan programmé démarre sa nouvelle phase ici | `ActionIssueInvoice` |
+| facture nette de crédit à zéro | période réglée sans paiement | `ActionPaidByCredit` |
+| paiement dû (échéance passée, ou première facture / fin d'essai impayée) | rattrape la facture si jamais émise ; au-delà de `dû + Grace` (ou `IncompleteTTL` pour la première facture sans essai) → `expired` | `ActionExpire` |
+| première facture sans essai, dans le délai | reste `incomplete`, pas de relance | – |
+| échéance passée, dans la grâce | `past_due` ; une relance par passage quand un `ReminderOffsets` est atteint | `ActionSendReminder` |
+
+`billing.DefaultPolicy()` : `InvoiceLead` 3 jours, `ReminderOffsets` {0, 48 h, 120 h} (après l'échéance), `Grace` 7 jours, `AccessDuringGrace` vrai, `IncompleteTTL` 48 h, `ChangeTTL` 48 h. Une `Policy` vide équivaut à la politique par défaut. `HasAccess(now, policy)` : faux pour `canceled`/`expired` ; jamais payé → seulement pendant l'essai ; sinon jusqu'à `PaidThrough` (+ `Grace` si `AccessDuringGrace`).
+
+`billing.Charge(ctx, creator, invoice, ChargeOptions)` crée le lien de paiement d'une facture (`Reference` = celle de la facture, `IdempotencyKey` = idem, `Metadata["subscription_id"]`). `creator` est un `*pay.Router` ou un `pay.Provider`.
+
+### 8.3 `ApplyPayment`
+
+`sub.ApplyPayment(ref, paid Money) (Subscription, applied bool, error)` : à appeler à `payment.succeeded` quand `ParseReference(ref)` est ok. `paid` doit égaler le **montant de la facture** (prix net du crédit déduit, ou montant du changement de plan) : lis `e.Payment.Amount`, ce que le provider a réellement encaissé.
+
+| Cas | Résultat |
+|---|---|
+| référence d'un autre abonnement, ou pas une référence d'abonnement | `ErrWrongSubscription` |
+| facture d'un changement immédiat en attente, montant exact | bascule de phase, `applied=true` |
+| … montant différent | `ErrAmountMismatch` |
+| ancienne phase, ou période déjà payée (webhook rejoué) | `(s, false, nil)` : sans effet |
+| `epoch+1` période 0 sans changement en attente (abandonné/expiré/annulé) | **`ErrNoPendingChange`** : argent encaissé, rembourse ou refais le changement |
+| autre `epoch` futur | `ErrWrongSubscription` |
+| abonnement `expired` ou `canceled` | **`ErrExpired`** : argent encaissé, rembourse ou `ApplyLatePayment` |
+| période sautée | `ErrOutOfOrder` |
+| montant ≠ facture | `ErrAmountMismatch` |
+| sinon | période payée, crédit consommé, `active`, `applied=true` |
+
+`sub.ApplyLatePayment(now, paid)` réactive un abonnement expiré/annulé à partir d'un paiement reçu après coup : le calendrier repart de `now` avec une nouvelle `Epoch`, première période payée. `sub.Reactivate(now)` repart sans paiement (statut `incomplete`, nouvelles références). `sub.Cancel(now, atPeriodEnd)` : en fin de période (plus aucune facture, accès conservé jusqu'au bout) ou immédiat (aucun remboursement calculé : fais-le avec `pay.Refunder`).
+
+### 8.4 Changer de plan : `ChangePlan`
+
+`sub.ChangePlan(now, newPlan, ChangeOptions{Timing, NoProration}) (Subscription, *Invoice, error)`.
+
+- **Pendant l'essai** : le plan est simplement remplacé (aucun prorata, aucune facture).
+- **`TimingAuto`** (défaut) : immédiat si le nouveau plan coûte plus cher **par jour** (comparaison par produit en croix, mois = 30 jours, année = 365, uniquement pour comparer), sinon en fin de période. `TimingImmediate` et `TimingAtPeriodEnd` forcent le choix.
+- **Fin de période** (downgrade) : aucun prorata, aucun remboursement ; renvoie `(s, nil, nil)` ; le plan change tout seul dans `Evaluate`, juste avant la facture suivante, **sans coupure d'accès** (`Carry`).
+- **Immédiat** : le temps **non utilisé** de l'ancien plan devient un crédit `prix × restant/total` (entiers, arrondi au plus proche). Le reste dû = nouveau prix − (crédit + solde existant). Chaque changement immédiat **démarre une nouvelle phase** ancrée à l'instant du changement (`Epoch+1`), ce qui gère aussi les changements d'intervalle (mensuel → annuel). Si le reste dû est positif, renvoie une `*Invoice` de référence `sub_<id>_<epoch+1>_0` ; **l'abonné reste sur son ancien plan jusqu'au paiement** (sans carte enregistrée, on ne monte pas un client en gamme avant qu'il ait payé) ; `ApplyPayment` bascule. Si le crédit couvre tout, le changement est appliqué tout de suite sans paiement, et le surplus reste en **solde de crédit** (`Subscription.Credit`), déduit des factures suivantes (`ActionPaidByCredit` quand une facture tombe à zéro).
+- `NoProration` : pas de crédit pour le temps non utilisé (le client paie le prix entier ; rarement souhaitable).
+- Refus : `ErrSamePlan`, `ErrCurrencyChange`, `ErrChangePending` (un changement immédiat attend déjà son paiement), `ErrInvoiceOutstanding` (une facture est en attente), `ErrNotChangeable` (annulation programmée, statut ni essai ni actif, jamais payé, couverture terminée).
+- `sub.CancelPendingChange()` abandonne un changement en attente (expire aussi son lien de paiement avec `pay.Expirer`).
+- Pas de remboursement automatique d'un crédit résiduel : si tu préfères rembourser plutôt que garder un solde, fais-le avec `pay.Refunder`.
+
+Exemple chiffré : Pro 15 000 F/mois payé le 1er janvier (période 1er janvier → 1er février, 31 jours). Le 11 janvier : Business 30 000 F. Crédit = 15 000 × 21/31 = 10 161 F ; reste dû **19 839 F** ; facture `sub_<id>_1_0` du 11 janvier au 11 février ; après paiement : phase 1, ancre le 11 janvier, renouvellements les 11 février, 11 mars. Variante : passage immédiat à Basic 5 000 F : le crédit 10 161 F couvre tout, appliqué sans paiement, solde 5 161 F ; la facture suivante (3 jours avant le 11 février) tombe à zéro (payée par crédit, solde 161 F) ; la suivante est de 4 839 F.
+
+Extraits de code des flux d'abonnement : section 10.
+
+## 9. API HTTP et client TypeScript
+
+### 9.1 `payhttp` (côté Go)
+
+Deux handlers `net/http` à monter (le mux doit déclarer `{provider}` et `{id}` pour le second) :
+
+- `payhttp.CheckoutHandler(creator, resolve, ...Options)` : `POST` → **201** + `pay.Checkout` en JSON. `resolve(ctx, r, body)` transforme l'**intention** du client en `pay.CheckoutRequest` : c'est là que tu authentifies, relis la commande, vérifies le propriétaire et fixes le montant.
+- `payhttp.PaymentHandler(lookup, authorize, ...Options)` : `GET /payments/{provider}/{id}` → **200** + `pay.Payment`. `authorize` est **obligatoire** (le constructeur panique sans lui : sans autorisation, n'importe qui lirait n'importe quel paiement) et s'exécute **avant** tout appel au provider.
+- `*payhttp.Error{Status, Code, Message}` : l'erreur que ton code renvoie volontairement (401, 403, 404, 409, 422...). Toute autre erreur est traduite sans fuite d'informations internes.
+
+| Cas | Statut | `error.code` |
+|---|---|---|
+| `*payhttp.Error` | son `Status` | son `Code` |
+| méthode incorrecte | 405 | `method_not_allowed` |
+| corps trop gros (défaut 64 Kio) | 413 | `body_too_large` |
+| corps non JSON | 400 | `invalid_json` |
+| `provider`/`id` manquants | 400 | `invalid_path` |
+| provider ou paiement inconnu | 404 | `not_found` |
+| `ErrNoProvider`, `ErrUnsupported` | 422 | `unsupported` |
+| `*pay.Error` retryable | 503 | `provider_unavailable` |
+| `*pay.Error` non retryable | 422 | `provider_error` |
+| autre erreur | 500 | `internal` |
+
+Les messages des providers ne sortent jamais vers le client (ils sont loggés). Réponses : `Content-Type: application/json`, `Cache-Control: no-store`. Corps d'erreur : `{"error":{"code":"...","message":"..."}}`. Contrat JSON exact : annexe C (fixtures partagées par les tests Go et TypeScript).
+
+### 9.2 Client TypeScript (`@noobmaisfier/pay-client`)
+
+Zéro dépendance, React optionnel (`@noobmaisfier/pay-client/react`). Il n'a **aucune clé API** : il appelle ton backend.
+
+- `createPayClient({baseUrl, fetch?, headers?, credentials?, timeoutMs?})` renvoie `{createCheckout, getPayment, waitForPayment, redirectToCheckout}`. `baseUrl` = là où tu as monté les handlers (ex. `/api/pay`) ; les chemins sont `/checkouts` et `/payments/{provider}/{id}`. `headers` peut être une fonction asynchrone (jeton rafraîchi). Délai par requête : 15 s par défaut.
+- `createCheckout(body, {signal?, idempotencyKey?})` : `body` est une **intention opaque** (`{orderId}`), jamais un prix.
+- `waitForPayment(provider, id, opts)` : relit jusqu'à ce que le statut ne soit plus `pending` (donc **aussi à `authorized`** : le client a payé, la capture se fera plus tard). Pour attendre l'encaissement : `until: (p) => isFinal(p.status)`. Backoff 2 s → ×1,5 → 8 s ; délai total 5 min ; tolère jusqu'à 5 erreurs retryables consécutives (réseau, 503) ; `PayTimeoutError` (avec `lastPayment`) au délai ; `AbortSignal` supporté. Le polling est une commodité d'affichage : seul le webhook livre la commande.
+- `redirectToCheckout(checkout, navigate?)` : refuse tout ce qui n'est pas `https:` (ou `http:` sur `localhost`).
+- Réponses **validées à l'exécution** (`parseCheckout`, `parsePayment`) : un backend mal configuré donne `invalid_response`, pas un `undefined` plus loin.
+- `PayError{status, code, retryable}` : `retryable` vrai pour `status` 0 (réseau/timeout), 429, 503. Codes générés côté client : `network_error`, `request_timeout`, `invalid_response`, `http_<statut>`, `timeout` (`PayTimeoutError`, non retryable). Une annulation voulue (`AbortSignal`) est relancée **telle quelle**, pas déguisée en `PayError`.
+- `PaymentStatus` : `pending`, `authorized`, `succeeded`, `failed`, `expired`, `canceled`, `refunded`. `isFinal(status)` est faux pour `pending` et `authorized` ; `isSettled(status)` est vrai pour tout sauf `pending`.
+- Hooks React : `usePayment(client, provider?, id?, options)` (suit le paiement, se désabonne au démontage, ne lit rien sans id ou si `enabled=false`) et `useCheckout(client)` (`start`, `startAndRedirect`, ne lève pas, ne met jamais d'état à jour après démontage).
+- Utilitaires : `formatMoney(money, locale?)`, `toMajor(money)`, `exponent(currency)` (mêmes règles de décimales que le Go).
+
+Exemples : section 10.8. API complète : annexe B.
+
+## 10. Workflows complets
+
+Tous les extraits Go et TypeScript de cette section et des sections 6 et 9 sont **compilés** (`go vet`, `tsc`) : ils ne dérivent pas du code. Les fonctions `loadOrder`, `insertPaymentEvent`, `savePlan`, etc. représentent **tes** requêtes qlx et ton code métier ; elles sont vides dans le fichier source `examples/workflows/workflows.go`.
+
+### 10.1 Paiement simple (commande → paiement → livraison)
+
+1. Le front appelle `pay.createCheckout({orderId})` : jamais de prix.
+2. `ResolveCheckout` authentifie l'utilisateur, relit la commande (propriétaire vérifié) et fixe le montant ; `router.CreateCheckout` renvoie l'URL du provider.
+3. Le front appelle `redirectToCheckout`.
+4. Le provider appelle `POST /webhooks/{provider}` : `WebhookHandler` vérifie la signature, `OnEvent` insère l'événement (clé unique), marque la commande payée via `Payment.Reference`, stocke `Payment.TransactionID`.
+5. Au retour, le front peut suivre le statut avec `waitForPayment` (affichage seulement).
+
+```go
+// Assemble providers, routeur, webhooks et routes du client TypeScript.
+func Setup() (*pay.Router, http.Handler, error) {
+	waveClient, err := wave.New(wave.Config{
+		APIKey:        os.Getenv("WAVE_API_KEY"),
+		SigningSecret: os.Getenv("WAVE_SIGNING_SECRET"), // request signing, recommandé
+		WebhookSecret: os.Getenv("WAVE_WEBHOOK_SECRET"),
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	paydunyaClient, err := paydunya.New(paydunya.Config{
+		MasterKey:   os.Getenv("PAYDUNYA_MASTER_KEY"),
+		PrivateKey:  os.Getenv("PAYDUNYA_PRIVATE_KEY"),
+		Token:       os.Getenv("PAYDUNYA_TOKEN"),
+		StoreName:   "Ma boutique",
+		CallbackURL: "https://api.shop.sn/webhooks/paydunya", // endpoint IPN
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	router := pay.NewRouter(waveClient, paydunyaClient).
+		Route(pay.Currency("XOF"), "wave", "paydunya"). // bascule sur PayDunya si Wave est indisponible
+		Default("wave")
+
+	mux := http.NewServeMux()
+	// un seul endpoint webhook pour tous les providers : /webhooks/wave, /webhooks/paydunya...
+	mux.Handle("POST /webhooks/{provider}", &pay.WebhookHandler{
+		Resolve: func(r *http.Request) (pay.Provider, error) { return router.Provider(r.PathValue("provider")) },
+		OnEvent: OnEvent,
+	})
+	// routes appelées par le client TypeScript
+	mux.Handle("POST /api/pay/checkouts", payhttp.CheckoutHandler(router, ResolveCheckout))
+	mux.Handle("GET /api/pay/payments/{provider}/{id}", payhttp.PaymentHandler(router, AuthorizePaymentRead))
+	return router, mux, nil
+}
+```
+
+```go
+// ResolveCheckout : le navigateur envoie {"orderId":"42"}, JAMAIS un prix. Le montant vient de ta base.
+func ResolveCheckout(ctx context.Context, r *http.Request, body json.RawMessage) (pay.CheckoutRequest, error) {
+	user := userFromRequest(r) // ton authentification (cookie, JWT...)
+	if user == "" {
+		return pay.CheckoutRequest{}, &payhttp.Error{Status: 401, Code: "unauthenticated", Message: "sign in first"}
+	}
+	var in struct {
+		OrderID string `json:"orderId"`
+	}
+	if err := json.Unmarshal(body, &in); err != nil || in.OrderID == "" {
+		return pay.CheckoutRequest{}, &payhttp.Error{Status: 400, Code: "invalid_order", Message: "orderId is required"}
+	}
+	o, err := loadOrder(ctx, in.OrderID, user) // requête qlx qui vérifie aussi le propriétaire
+	if err != nil || o == nil {
+		return pay.CheckoutRequest{}, &payhttp.Error{Status: 404, Code: "order_not_found", Message: "unknown order"}
+	}
+	return pay.CheckoutRequest{
+		Reference:     o.Reference, // reviendra dans Event.Payment.Reference
+		Amount:        pay.XOF(o.TotalXOF),
+		Description:   "Commande " + o.Reference,
+		SuccessURL:    "https://shop.sn/orders/" + in.OrderID + "?paid=1",
+		CancelURL:     "https://shop.sn/orders/" + in.OrderID,
+		CustomerEmail: o.Email,
+	}, nil
+}
+
+// AuthorizePaymentRead : sans cette fonction, n'importe qui lirait n'importe quel paiement.
+func AuthorizePaymentRead(ctx context.Context, r *http.Request, provider, paymentID string) error {
+	user := userFromRequest(r)
+	ok, err := orderOwnedBy(ctx, user, provider, paymentID)
+	if err != nil || !ok {
+		return &payhttp.Error{Status: 403, Code: "forbidden", Message: "not your payment"}
+	}
+	return nil
+}
+```
+
+```go
+// OnEvent est appelé une fois par événement VÉRIFIÉ. Il doit être rapide (Wave exige < 5 s) et
+// idempotent. Renvoyer une erreur fait répondre 500 : le provider rejouera.
+func OnEvent(ctx context.Context, e *pay.Event) error {
+	// 1. idempotence : PRIMARY KEY (provider, event_id) → INSERT ... ON CONFLICT DO NOTHING
+	inserted, err := insertPaymentEvent(ctx, e)
+	if err != nil {
+		return err
+	}
+	if !inserted {
+		return nil // doublon déjà traité
+	}
+
+	switch e.Type {
+	case pay.EventPaymentSucceeded:
+		// abonnement ? (référence "sub_<id>_<epoch>_<période>")
+		if _, _, _, ok := billing.ParseReference(e.Payment.Reference); ok {
+			return ApplySubscriptionPayment(ctx, e)
+		}
+		// commande : garde TransactionID, c'est la clé des remboursements et litiges futurs
+		if err := markOrderPaid(ctx, e.Payment.Reference, e.Payment.TransactionID, e.Payment.PaidAt); err != nil {
+			return err
+		}
+		return SettleSellers(ctx, e)
+
+	case pay.EventPaymentAuthorized:
+		// capture manuelle (Adyen) : fonds réservés, RIEN n'est encaissé. Ne livre pas.
+		return markOrderStatus(ctx, e.Payment.Reference, pay.StatusAuthorized)
+
+	case pay.EventPaymentFailed:
+		// tentative échouée : le client peut réessayer, le statut ne change pas. Informatif.
+
+	case pay.EventPaymentExpired, pay.EventPaymentCanceled:
+		return markOrderStatus(ctx, e.Payment.Reference, e.Payment.Status)
+
+	case pay.EventPaymentCaptureFailed:
+		alertOps(ctx, "capture failed: do not ship", e) // peut suivre un payment.succeeded
+
+	case pay.EventRefundSucceeded:
+		return OnRefund(ctx, e)
+
+	case pay.EventDisputeOpened, pay.EventDisputeWon, pay.EventDisputeLost:
+		return OnDispute(ctx, e)
+	}
+	return nil
+}
+```
+
+### 10.2 Marketplace : encaisser et répartir
+
+1. `Prepare` choisit le mode (natif si possible, sinon après encaissement) et refuse si un vendeur ne peut pas être payé.
+2. Tu sauvegardes le `Plan`, puis `router.CreateCheckout` avec `Splits: plan.Splits` (vide en mode après-encaissement).
+3. À `payment.succeeded` : `SaleEntries` crédite chaque vendeur et ta commission ; en mode après-encaissement, `Execute` reverse chaque vendeur avec le `claim` qui évite le double paiement.
+
+```go
+// StartMarketplaceCheckout : Prepare choisit seul entre split natif et reversement après encaissement.
+func StartMarketplaceCheckout(ctx context.Context, router *pay.Router, collect pay.Provider,
+	ord marketplace.Order, sellers map[string]marketplace.Seller) (*pay.Checkout, error) {
+
+	plan, err := marketplace.Prepare(ord, sellers, collect, marketplace.Options{Description: "Commande " + ord.Reference})
+	if err != nil {
+		return nil, err // marketplace.ErrNoSettlement : aucun moyen de payer un vendeur, on n'encaisse pas
+	}
+	if err := savePlan(ctx, ord.Reference, plan); err != nil {
+		return nil, err
+	}
+	return router.CreateCheckout(ctx, pay.CheckoutRequest{
+		Reference:  ord.Reference,
+		Amount:     plan.Total,
+		SuccessURL: "https://shop.sn/ok",
+		CancelURL:  "https://shop.sn/ko",
+		Splits:     plan.Splits, // vide en mode ModeAfterCharge ; rempli en mode natif (Stripe, Adyen)
+	})
+}
+```
+
+```go
+// SettleSellers : à payment.succeeded, écrit le grand livre puis, en mode après-encaissement, reverse les vendeurs.
+func SettleSellers(ctx context.Context, e *pay.Event) error {
+	plan, err := loadPlan(ctx, e.Payment.Reference)
+	if err != nil || plan == nil {
+		return err
+	}
+	if err := insertLedger(ctx, marketplace.SaleEntries(e.Payment.Reference, plan.Shares, time.Now())); err != nil {
+		return err
+	}
+	if plan.Mode != marketplace.ModeAfterCharge {
+		return nil // split natif : le provider a déjà réparti
+	}
+	providers := map[string]pay.Provider{} // nom → provider (router.Provider)
+	for _, tr := range plan.Transfers {
+		if _, ok := providers[tr.Provider]; !ok {
+			// providers[tr.Provider], _ = router.Provider(tr.Provider)
+		}
+	}
+	// claim = INSERT INTO payouts (reference, ..., status) VALUES (..., 'reserved') ON CONFLICT DO NOTHING
+	// → (true, nil) : tu paies ; (false, nil) : déjà réservé, on saute. C'est ce qui évite le double paiement.
+	for _, r := range marketplace.Execute(ctx, plan, providers, claimPayout) {
+		req := r.Transfer.Request
+		switch {
+		case r.Skipped:
+		case errors.Is(r.Err, pay.ErrAmbiguous):
+			// issue inconnue (PayDunya : timeout/5xx) : NE REJOUE PAS. Marque 'ambiguous', vérifie le tableau de bord.
+			_ = setPayoutStatus(ctx, req.Reference, "ambiguous", nil)
+		case r.Err != nil:
+			_ = setPayoutStatus(ctx, req.Reference, "failed", nil) // refus net : corrige puis rejoue
+		case r.Payout.Status == pay.PayoutFailed:
+			_ = setPayoutStatus(ctx, req.Reference, "failed", r.Payout)
+		default:
+			// débite le vendeur dès que le reversement existe (succeeded OU processing)
+			entry := marketplace.PayoutEntry(req.Reference, r.Transfer.SellerID, r.Payout.Amount, time.Now())
+			if err := insertLedger(ctx, []marketplace.Entry{entry}); err != nil {
+				return err
+			}
+			_ = setPayoutStatus(ctx, req.Reference, string(r.Payout.Status), r.Payout)
+		}
+	}
+	return nil
+}
+```
+
+### 10.3 Remboursement et litige
+
+1. Tu lances `Refund` (Wave : id du checkout ; Stripe : id de session ; Adyen : PSP reference).
+2. Le webhook `refund.succeeded` arrive : tu retrouves la commande par `Payment.TransactionID` et `RefundEntries` répartit le remboursement entre vendeurs (commission rendue au prorata par défaut).
+3. `dispute.opened` avec `FundsWithdrawn` : `DisputeEntries` reprend le montant au vendeur. `dispute.won` : `DisputeWonEntries` restitue exactement ce qui avait été repris. Utilise `Dispute.RespondBy` pour ne pas rater la date limite de contestation.
+
+```go
+// OnRefund : retrouve la commande par TransactionID (stocké à payment.succeeded), puis répartit le remboursement.
+func OnRefund(ctx context.Context, e *pay.Event) error {
+	ref, err := orderRefByTransaction(ctx, e.Provider, e.Payment.TransactionID)
+	if err != nil || ref == "" {
+		return err
+	}
+	shares, err := loadShares(ctx, ref)
+	if err != nil {
+		return err
+	}
+	// la commission est rendue au prorata (FeeKept / FeeRefunded sont les autres politiques)
+	entries, err := marketplace.RefundEntries(ref, e.Refund.ID, shares, e.Refund.Amount, marketplace.FeeRefundedProportionally, time.Now())
+	if err != nil {
+		return err
+	}
+	return insertLedger(ctx, entries)
+}
+
+// OnDispute : le litige est reporté sur le vendeur tant que tu ne l'as pas gagné.
+func OnDispute(ctx context.Context, e *pay.Event) error {
+	ref, err := orderRefByTransaction(ctx, e.Provider, e.Payment.TransactionID)
+	if err != nil || ref == "" {
+		return err
+	}
+	shares, err := loadShares(ctx, ref)
+	if err != nil {
+		return err
+	}
+	d, now, noFee := e.Dispute, time.Now(), pay.Money{} // noFee : mets les frais de litige du provider si tu les répercutes
+	var entries []marketplace.Entry
+	switch e.Type {
+	case pay.EventDisputeOpened:
+		if d.FundsWithdrawn { // Adyen CHARGEBACK, Stripe hors "warning_*" : l'argent est déjà parti
+			entries, err = marketplace.DisputeEntries(ref, d.ID, shares, d.Amount, noFee, now)
+		}
+	case pay.EventDisputeWon:
+		entries, err = marketplace.DisputeWonEntries(ref, d.ID, shares, d.Amount, noFee, now) // restitue exactement ce qui a été repris
+	}
+	if err != nil {
+		return err
+	}
+	return insertLedger(ctx, entries)
+}
+```
+
+### 10.4 Reversements Wave : réconciliation et versement hebdomadaire
+
+Wave n'a pas de webhook de reversement : un cron relit les reversements en suspens ; un versement hebdomadaire regroupe le solde disponible (moins de frais).
+
+```go
+// ReconcileCron (toutes les quelques minutes) : Wave n'a AUCUN webhook de reversement, relis les reversements en suspens.
+func ReconcileCron(ctx context.Context, providers map[string]pay.Provider) error {
+	records, err := listOpenPayouts(ctx) // status IN ('reserved','pending','ambiguous')
+	if err != nil {
+		return err
+	}
+	for _, r := range marketplace.ReconcilePayouts(ctx, providers, records) {
+		ref := r.Record.Reference
+		switch {
+		case r.Duplicate:
+			fmt.Println("ALERTE : plusieurs reversements pour", ref, ": argent peut-être versé deux fois")
+		case r.Verdict == marketplace.VerdictSucceeded, r.Verdict == marketplace.VerdictPending:
+			_ = setPayoutStatus(ctx, ref, string(r.Payout.Status), r.Payout)
+		case r.Verdict == marketplace.VerdictFailed:
+			_ = setPayoutStatus(ctx, ref, "failed", r.Payout)
+			// recrédite le vendeur : PayoutReversedEntry(ref, sellerID, amount, now) dans le grand livre
+		case r.Verdict == marketplace.VerdictNotFound:
+			// le provider ne connaît pas cette référence : sur Wave/Stripe tu peux rejouer le MÊME PayoutRequest
+		default: // VerdictUnknown : provider sans relecture (PayDunya) → vérifier à la main
+		}
+	}
+	return nil
+}
+```
+
+```go
+// WeeklyPayout regroupe le solde disponible d'un vendeur en un seul reversement (moins de frais Wave).
+func WeeklyPayout(ctx context.Context, p pay.Payouter, sellerID, phone, week string) error {
+	entries, err := listLedger(ctx, sellerID)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	// les ventes de moins de 7 jours restent bloquées (remboursements, litiges) ; les débits comptent tout de suite
+	avail := marketplace.Available(entries, marketplace.SellerAccount(sellerID), "XOF", now, 7*24*time.Hour)
+	req, ok := marketplace.ScheduledPayout(sellerID, phone, week, pay.XOF(avail), pay.XOF(5000))
+	if !ok {
+		return nil // en dessous du minimum
+	}
+	po, err := p.Payout(ctx, *req) // Reference "po:<vendeur>:<semaine>" : stable, donc rejouable sur Wave
+	if err != nil {
+		return err
+	}
+	if po.Status == pay.PayoutPending { // Wave "processing" : attente bornée, le cron de réconciliation prendra le relais
+		po, err = marketplace.WaitForPayout(ctx, p, po.ID, marketplace.WaitOptions{Timeout: 20 * time.Second})
+		if err != nil && !errors.Is(err, marketplace.ErrStillPending) {
+			return err
+		}
+	}
+	return insertLedger(ctx, []marketplace.Entry{marketplace.PayoutEntry(req.Reference, sellerID, req.Amount, now)})
+}
+```
+
+### 10.5 Abonnement par lien
+
+1. `billing.New` crée l'abonnement ; tu le sauvegardes.
+2. Un cron horaire appelle `Evaluate(now)` ; tu sauvegardes l'état puis exécutes les actions : `ActionIssueInvoice` et `ActionSendReminder` → `billing.Charge` crée le lien que tu envoies au client ; `ActionPaidByCredit` → rien à encaisser ; `ActionExpire` → coupe l'accès ; `ActionChangeExpired` → expire le lien du changement abandonné.
+3. À `payment.succeeded` dont la référence est `sub_...`, `ApplyPayment` prolonge la période (idempotent).
+4. Sans paiement : relances à 0, 2 et 5 jours après l'échéance, `past_due` avec accès conservé, puis `expired` après 7 jours.
+5. Paiement après expiration : `ErrExpired` → rembourse ou `ApplyLatePayment`.
+
+```go
+// BillingCron (toutes les heures) : fait avancer les abonnements et exécute les actions.
+// Persiste l'état ET les actions dans la même transaction (outbox), puis envoie : un crash ne perd ni ne double une facture.
+func BillingCron(ctx context.Context, router *pay.Router, now time.Time) error {
+	subs, err := listLiveSubscriptions(ctx) // status NOT IN ('canceled','expired')
+	if err != nil {
+		return err
+	}
+	for _, s := range subs {
+		next, actions := s.Evaluate(now, billing.DefaultPolicy())
+		if err := saveSubscription(ctx, next); err != nil {
+			return err
+		}
+		for _, a := range actions {
+			switch a.Type {
+			case billing.ActionIssueInvoice, billing.ActionSendReminder:
+				co, err := billing.Charge(ctx, router, a.Invoice, billing.ChargeOptions{
+					SuccessURL:    "https://app.shop.sn/billing?paid=1",
+					CancelURL:     "https://app.shop.sn/billing",
+					CustomerEmail: customerEmail(ctx, s.CustomerID),
+				})
+				if err != nil {
+					return err
+				}
+				_ = sendPaymentLink(ctx, s.CustomerID, a.Invoice.Description, co) // email, SMS, WhatsApp
+			case billing.ActionPaidByCredit:
+				_ = notifyCustomer(ctx, s.CustomerID, "Période réglée par votre crédit")
+			case billing.ActionExpire:
+				_ = notifyCustomer(ctx, s.CustomerID, "Abonnement expiré")
+			case billing.ActionChangeExpired:
+				// la facture de changement de plan n'a pas été payée : expire son lien (pay.Expirer) ; il reste sur son plan
+			}
+		}
+	}
+	return nil
+}
+```
+
+```go
+// ApplySubscriptionPayment : à payment.succeeded dont la référence est "sub_...". Idempotent.
+func ApplySubscriptionPayment(ctx context.Context, e *pay.Event) error {
+	subID, _, _, ok := billing.ParseReference(e.Payment.Reference)
+	if !ok {
+		return nil
+	}
+	sub, err := loadSubscription(ctx, subID)
+	if err != nil {
+		return err
+	}
+	next, applied, err := sub.ApplyPayment(e.Payment.Reference, e.Payment.Amount)
+	switch {
+	case errors.Is(err, billing.ErrExpired):
+		// le client a payé APRÈS l'expiration : l'argent est encaissé, ne l'ignore jamais.
+		// Soit tu rembourses (pay.Refunder), soit tu le réactives :
+		next, err = sub.ApplyLatePayment(time.Now(), e.Payment.Amount)
+		applied = err == nil
+	case errors.Is(err, billing.ErrNoPendingChange):
+		alertOps(ctx, "paiement d'un changement de plan abandonné : rembourser ou refaire le changement", e)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !applied {
+		return nil // webhook rejoué ou ancienne phase : sans effet
+	}
+	return saveSubscription(ctx, next)
+}
+```
+
+### 10.6 Changement de plan
+
+Upgrade (immédiat, prorata) : facture du reste à payer, plan inchangé jusqu'au paiement. Downgrade : programmé en fin de période, sans coupure d'accès. Le lien n'est renvoyé que s'il y a un reste à payer.
+
+```go
+// ChangePlan : upgrade (immédiat, prorata) ou downgrade (fin de période). Renvoie un lien seulement s'il y a un reste à payer.
+func ChangePlan(ctx context.Context, router *pay.Router, subID string, to billing.Plan) (*pay.Checkout, error) {
+	sub, err := loadSubscription(ctx, subID)
+	if err != nil {
+		return nil, err
+	}
+	next, inv, err := sub.ChangePlan(time.Now(), to, billing.ChangeOptions{}) // Timing: auto
+	if err != nil {
+		return nil, err // ErrInvoiceOutstanding, ErrChangePending, ErrNotChangeable, ErrSamePlan, ErrCurrencyChange
+	}
+	if err := saveSubscription(ctx, next); err != nil {
+		return nil, err
+	}
+	if inv == nil {
+		return nil, nil // changement programmé, ou appliqué sans paiement (crédit suffisant)
+	}
+	// l'abonné reste sur son ancien plan jusqu'au paiement de cette facture (ApplyPayment bascule)
+	return billing.Charge(ctx, router, *inv, billing.ChargeOptions{
+		SuccessURL: "https://app.shop.sn/billing?changed=1", CancelURL: "https://app.shop.sn/billing",
+	})
+}
+```
+
+### 10.7 Capture manuelle (Adyen)
+
+1. Crée le client avec `ManualCapture: true` (extrait `adyen_manual_capture` en section 6.4) et route les paiements concernés vers lui.
+2. `payment.authorized` : fonds réservés. Stocke `Payment.TransactionID` (PSP reference), ne livre rien.
+3. Tu vérifies stock/fraude, puis `Capture(PSP reference, montant, référence)` ou `Void`.
+4. Le webhook `CAPTURE` donne `payment.succeeded` (livre alors) ; `CANCELLATION` donne `payment.canceled` ; `EXPIRE` donne `payment.expired`.
+5. `payment.capture_failed` peut arriver même après une capture réussie : alerte-toi et ne livre pas.
+
+### 10.8 Client TypeScript
+
+```ts
+const pay = createPayClient({
+  baseUrl: "/api/pay", // là où tu as monté CheckoutHandler et PaymentHandler
+  credentials: "include", // cookies de session
+});
+
+/** Clic sur « Payer » : envoie une INTENTION (orderId), jamais un prix. */
+export async function startPayment(orderId: string): Promise<void> {
+  try {
+    const checkout = await pay.createCheckout({ orderId }, { idempotencyKey: `checkout:${orderId}` });
+    sessionStorage.setItem("checkout", JSON.stringify({ provider: checkout.provider, id: checkout.id }));
+    pay.redirectToCheckout(checkout); // refuse tout ce qui n'est pas https
+  } catch (e) {
+    if (e instanceof PayError) {
+      if (e.code === "order_already_paid") return; // un de TES codes (payhttp.Error)
+      if (e.code === "unsupported") throw new Error("Aucun moyen de paiement disponible pour cette commande");
+      if (e.retryable) throw new Error("Service de paiement momentanément indisponible, réessayez");
+    }
+    throw e;
+  }
+}
+
+/** Au retour du provider : le polling n'est qu'un confort d'affichage, seul le webhook livre la commande. */
+export async function afterReturn(): Promise<string> {
+  const { provider, id } = JSON.parse(sessionStorage.getItem("checkout") ?? "{}") as { provider: string; id: string };
+  try {
+    const p = await pay.waitForPayment(provider, id, { timeoutMs: 120_000 });
+    switch (p.status) {
+      case "succeeded":
+        return `Payé : ${p.amount ? formatMoney(p.amount, "fr-FR") : ""}`;
+      case "authorized":
+        return "Paiement accepté, en cours de validation"; // capture manuelle : pas encore encaissé
+      default:
+        return "Paiement non abouti";
+    }
+  } catch (e) {
+    if (e instanceof PayTimeoutError) return "Toujours en cours, nous vous préviendrons par email";
+    throw e;
+  }
+}
+
+/** Attendre l'ENCAISSEMENT d'une capture manuelle (peut prendre des jours : à éviter côté UI). */
+export const untilCaptured = (provider: string, id: string) =>
+  pay.waitForPayment(provider, id, { until: (p) => isFinal(p.status), timeoutMs: 600_000 });
+```
+
+```tsx
+const pay = createPayClient({ baseUrl: "/api/pay", credentials: "include" });
+
+export function PayButton({ orderId }: { orderId: string }) {
+  const { startAndRedirect, loading, error } = useCheckout(pay);
+  return (
+    <>
+      <button disabled={loading} onClick={() => startAndRedirect({ orderId })}>
+        {loading ? "Redirection…" : "Payer"}
+      </button>
+      {error && <p role="alert">Paiement impossible : {error.message}</p>}
+    </>
+  );
+}
+
+/** Page de retour : suit le paiement jusqu'à un état terminal et se désabonne au démontage. */
+export function PaymentStatus({ provider, id }: { provider: string; id: string }) {
+  const { payment, error, loading } = usePayment(pay, provider, id, { timeoutMs: 120_000 });
+  if (error) return <p role="alert">Impossible de lire le paiement ({error.message})</p>;
+  if (loading || !payment) return <p>Vérification du paiement…</p>;
+  return <p>{payment.status === "succeeded" ? "Merci, paiement reçu" : `Statut : ${payment.status}`}</p>;
+}
+```
+
+### 10.9 Tâches planifiées à prévoir
+
+| Tâche | Fréquence | Appelle |
+|---|---|---|
+| Faire avancer les abonnements | toutes les heures | `Subscription.Evaluate` sur les abonnements `NOT IN ('canceled','expired')` |
+| Réconcilier les reversements | toutes les quelques minutes | `marketplace.ReconcilePayouts` sur `reserved`/`pending`/`ambiguous` |
+| Réconcilier les paiements `pending` | toutes les quelques minutes | `GetPayment` (Wave et les liens Adyen n'envoient rien à l'expiration) |
+| Versement vendeur groupé | hebdomadaire | `marketplace.Available` + `ScheduledPayout` + `Payout` |
+| Alertes | continu | `payment.capture_failed`, `Reconciliation.Duplicate`, reversements `ambiguous`, litiges avec `RespondBy` proche |
+
+## 11. Schéma SQL
+
+Deux migrations à copier dans tes migrations qlx (adapte les types d'id et le nom de la colonne tenant). Aucune n'est exécutée par la lib.
+
+### 11.1 `migrations/001_payments.sql`
+
+```sql
+-- À copier dans les migrations de ton app (qlx : migrations/*.sql, puis `qlx gen`).
+-- La lib pay ne touche jamais à ta base : c'est ton service qui écrit ces tables
+-- depuis WebhookHandler.OnEvent et depuis tes handlers de checkout.
+-- Adapte les types d'id et le nom de la colonne tenant (shop_id, org_id...) à tes conventions.
+
+CREATE TABLE payments (
+    id                  uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id           uuid,                          -- marchand / organisation (multi-tenant)
+    provider            text        NOT NULL,          -- 'wave', 'stripe'...
+    provider_payment_id text        NOT NULL,          -- Checkout.ID (cos-..., cs_...)
+    reference           text        NOT NULL,          -- CheckoutRequest.Reference (ta commande/facture)
+    amount              bigint      NOT NULL CHECK (amount > 0), -- unités minimales (XOF: francs)
+    currency            char(3)     NOT NULL,
+    status              text        NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending','authorized','succeeded','failed','expired','canceled','refunded')),
+    checkout_url        text,
+    expires_at          timestamptz,
+    failure_code        text,                          -- dernière tentative échouée
+    failure_message     text,
+    transaction_id      text,                          -- id visible par le client (Wave)
+    paid_at             timestamptz,
+    created_at          timestamptz NOT NULL DEFAULT now(),
+    updated_at          timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (provider, provider_payment_id)
+);
+
+CREATE INDEX payments_reference_idx ON payments (reference);
+-- file de réconciliation : checkouts encore ouverts à relire via GetPayment
+CREATE INDEX payments_pending_idx ON payments (created_at) WHERE status = 'pending';
+
+-- Idempotence des webhooks : la clé primaire fait le travail.
+--   INSERT INTO payment_events (...) VALUES (...) ON CONFLICT DO NOTHING
+--   → 0 ligne affectée = doublon, on répond 200 sans retraiter.
+-- À exécuter dans la MÊME transaction que la mise à jour de `payments`.
+CREATE TABLE payment_events (
+    provider    text        NOT NULL,
+    event_id    text        NOT NULL,                  -- pay.Event.ID
+    type        text        NOT NULL,                  -- 'payment.succeeded'...
+    payment_id  uuid        REFERENCES payments (id),
+    payload     jsonb       NOT NULL,                  -- pay.Event.Raw, pour audit/rejeu
+    received_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (provider, event_id)
+);
+
+-- Transition d'état sûre face aux webhooks en désordre (équivalent de Status.CanTransitionTo) :
+--   UPDATE payments SET status = 'succeeded', paid_at = $2, updated_at = now()
+--   WHERE provider = $3 AND provider_payment_id = $1
+--     AND status IN ('pending','authorized','failed','expired','canceled');   -- un succès confirmé l'emporte toujours
+-- Capture manuelle (Adyen) : 'authorized' = fonds réservés, PAS encaissés. Ne livre qu'à 'succeeded'.
+```
+
+### 11.2 `migrations/002_marketplace_billing.sql`
+
+```sql
+-- Tables pour marketplace/ (grand livre, reversements, remboursements, litiges) et billing/ (abonnements).
+-- À copier dans tes migrations qlx. La lib ne touche jamais à la base : ces tables sont à TOI.
+-- Adapte les types d'id et les noms de colonnes tenant à tes conventions.
+
+-- ── Grand livre (marketplace.Entry) ─────────────────────────────────────────
+-- La clé primaire = marketplace.Entry.Key : déterministe, donc un webhook rejoué ou un
+-- recalcul n'écrit jamais deux fois la même écriture (INSERT ... ON CONFLICT DO NOTHING).
+CREATE TABLE ledger_entries (
+    key         text        PRIMARY KEY,
+    account     text        NOT NULL,                 -- 'platform' ou 'seller:<id>'
+    kind        text        NOT NULL,                 -- sale, fee, refund, refund_fee, dispute, dispute_reversal, payout, payout_reversed
+    amount      bigint      NOT NULL,                 -- signé, en unités minimales
+    currency    char(3)     NOT NULL,
+    ref         text        NOT NULL,                 -- commande / remboursement / litige / reversement
+    at          timestamptz NOT NULL
+);
+CREATE INDEX ledger_entries_account_idx ON ledger_entries (account, at);
+
+-- Solde d'un vendeur (même règle que marketplace.Balance) :
+--   SELECT account, SUM(amount) FROM ledger_entries WHERE currency = 'XOF' GROUP BY account;
+-- Disponible pour reversement (même règle que marketplace.Available, délai de sécurité 7 jours) :
+--   SELECT GREATEST(0, SUM(amount) FILTER (WHERE amount < 0 OR at <= now() - interval '7 days'))
+--   FROM ledger_entries WHERE account = 'seller:<id>' AND currency = 'XOF';
+
+-- ── Reversements aux vendeurs ───────────────────────────────────────────────
+-- 'reserved' est posé AVANT l'appel au provider : c'est le claim de marketplace.Execute.
+--   INSERT INTO payouts (reference, seller_id, provider, amount, currency, status)
+--   VALUES ($1, $2, $3, $4, $5, 'reserved') ON CONFLICT (reference) DO NOTHING;
+--   → 1 ligne insérée = tu paies ; 0 = déjà réservé, tu sautes.
+-- Un reversement 'ambiguous' (pay.ErrAmbiguous : timeout/5xx sur PayDunya) ne doit JAMAIS être
+-- rejoué automatiquement : vérifie le tableau de bord du provider, puis passe-le à succeeded ou failed.
+CREATE TABLE payouts (
+    reference          text        PRIMARY KEY,       -- "po:<commande>:<vendeur>" ou "po:<vendeur>:<période>"
+    seller_id          text        NOT NULL,
+    provider           text        NOT NULL,
+    provider_payout_id text,
+    amount             bigint      NOT NULL CHECK (amount > 0),
+    currency           char(3)     NOT NULL,
+    status             text        NOT NULL DEFAULT 'reserved'
+                       CHECK (status IN ('reserved','pending','succeeded','failed','reversed','ambiguous')),
+    failure_code       text,
+    failure_message    text,
+    created_at         timestamptz NOT NULL DEFAULT now(),
+    updated_at         timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX payouts_seller_idx ON payouts (seller_id, created_at);
+CREATE INDEX payouts_attention_idx ON payouts (status) WHERE status IN ('reserved','pending','ambiguous');
+
+-- ── Remboursements et litiges (événements refund.* / dispute.*) ─────────────
+-- transaction_id = pay.Payment.TransactionID du paiement d'origine (PSP reference Adyen,
+-- PaymentIntent Stripe...) : stocke-le sur `payments` quand payment.succeeded arrive.
+CREATE TABLE refunds (
+    provider       text        NOT NULL,
+    refund_id      text        NOT NULL,              -- pay.Refund.ID
+    transaction_id text        NOT NULL,
+    amount         bigint      NOT NULL,
+    currency       char(3)     NOT NULL,
+    status         text        NOT NULL CHECK (status IN ('succeeded','failed')),
+    reason         text,
+    created_at     timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (provider, refund_id)
+);
+
+CREATE TABLE disputes (
+    provider        text        NOT NULL,
+    dispute_id      text        NOT NULL,             -- pay.Dispute.ID
+    transaction_id  text        NOT NULL,
+    amount          bigint      NOT NULL,
+    currency        char(3)     NOT NULL,
+    status          text        NOT NULL CHECK (status IN ('open','won','lost')),
+    reason          text,
+    funds_withdrawn boolean     NOT NULL DEFAULT false,
+    respond_by      timestamptz,                      -- date limite pour contester
+    updated_at      timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (provider, dispute_id)
+);
+CREATE INDEX disputes_open_idx ON disputes (respond_by) WHERE status = 'open';
+
+-- ── Abonnements (billing.Subscription) ──────────────────────────────────────
+CREATE TABLE subscriptions (
+    id                   text        PRIMARY KEY,
+    customer_id          text        NOT NULL,
+    plan_id              text        NOT NULL,          -- plan ACTUEL : change à chaque phase
+    status               text        NOT NULL
+                         CHECK (status IN ('incomplete','trialing','active','past_due','expired','canceled')),
+    anchor               timestamptz NOT NULL,
+    trial_end            timestamptz,
+    epoch                integer     NOT NULL DEFAULT 0,    -- phase du calendrier : +1 à chaque réactivation ou changement de plan
+    carry                timestamptz,                       -- couverture reportée d'un changement de plan programmé
+    credit               bigint      NOT NULL DEFAULT 0,    -- crédit déduit des prochaines factures (temps non utilisé)
+    pending_change       jsonb,                             -- billing.PlanChange en attente (programmé ou facture impayée)
+    paid_periods         integer     NOT NULL DEFAULT 0,
+    invoiced_periods     integer     NOT NULL DEFAULT 0,
+    reminders_sent       integer     NOT NULL DEFAULT 0,
+    cancel_at_period_end boolean     NOT NULL DEFAULT false,
+    canceled_at          timestamptz,
+    created_at           timestamptz NOT NULL DEFAULT now()
+);
+-- Le cron appelle Subscription.Evaluate sur les abonnements non terminaux :
+CREATE INDEX subscriptions_live_idx ON subscriptions (status) WHERE status NOT IN ('canceled','expired');
+
+-- Factures émises (une par période) : retrouve le lien pour la relance.
+CREATE TABLE subscription_invoices (
+    reference       text        PRIMARY KEY,          -- billing.Reference(...) = CheckoutRequest.Reference
+    subscription_id text        NOT NULL REFERENCES subscriptions (id),
+    period          integer     NOT NULL,
+    period_start    timestamptz NOT NULL,
+    period_end      timestamptz NOT NULL,
+    amount          bigint      NOT NULL,
+    currency        char(3)     NOT NULL,
+    checkout_id     text,
+    checkout_url    text,
+    created_at      timestamptz NOT NULL DEFAULT now()
+);
+```
+
+## 12. Sécurité : liste de contrôle
+
+1. Le montant, la devise et les parts viennent **toujours** du serveur ; le navigateur n'envoie qu'une intention.
+2. `PaymentHandler` a un `authorize` qui vérifie la propriété du paiement (IDOR).
+3. Les webhooks sont lus en **corps brut** et vérifiés avant tout traitement ; la taille est bornée (`MaxBody`).
+4. Les événements sont dédupliqués par `Event.ID` (`UNIQUE (provider, event_id)`).
+5. Les secrets (clés API, `WebhookSecret`, `HMACKey`) restent côté serveur ; le client TypeScript n'en a aucun.
+6. PayDunya : laisse la re-vérification `confirm` activée (le hash d'IPN est statique).
+7. Wave : active le request signing (`SigningSecret`) ; une clé API fuitée ne suffit plus à appeler l'API.
+8. Adyen : vérifie la clé HMAC par endpoint (automatique ≠ manuel) ; ajoute un Basic auth si possible.
+9. Reversements : `claim` en base avant d'appeler le provider ; `ErrAmbiguous` ne se rejoue jamais ; surveille `Reconciliation.Duplicate`.
+10. Les messages d'erreur des providers ne sortent jamais vers le navigateur (déjà fait par `payhttp`).
+11. `redirectToCheckout` n'accepte que `https` (ou `http` sur localhost).
+12. Les liens de paiement envoyés par email/SMS sont des secrets au porteur : expire-les (`pay.Expirer`) quand une facture est abandonnée.
+
+## 13. Dépannage
+
+| Symptôme | Cause probable | Correction |
+|---|---|---|
+| Webhook Wave en 401 | corps modifié par un middleware (JSON re-sérialisé), mauvais `WebhookSecret`, horloge décalée de plus de 5 min, ou mode signing/secret partagé confondus | passe le corps brut, vérifie le secret et l'horloge |
+| Adyen rejoue ou désactive le webhook | réponse sans `[accepted]` ; `HMACKey` non hexadécimale ; réponse non 200 | utilise `WebhookHandler` (il répond `[accepted]`) ; clé hex |
+| Adyen 401 sur le webhook | `HMACKey` d'un autre endpoint (automatique vs manuel) ; Basic auth différent | une clé par endpoint |
+| `ErrUnsupported` à `CreateCheckout` avec `Splits` | provider non `NativeSplitter`, ou `CanSplit` faux (Stripe avec plusieurs vendeurs) | passe par `marketplace.Prepare` (il choisit le mode après-encaissement) |
+| `marketplace.ErrNoSettlement` | provider sans split ni payout, ou vendeur sans compte chez le provider qui paie | ajoute le compte du vendeur (`Seller.Accounts`) ou un `PayoutProvider` |
+| Reversement PayDunya en `ErrAmbiguous` | timeout ou 5xx : on ne sait pas si l'argent est parti | ne rejoue pas ; vérifie le tableau de bord ; marque `succeeded` ou `failed` |
+| IPN PayDunya en 503 | `confirm` injoignable ; PayDunya ne documente pas de retry | réconcilie avec `GetPayment` |
+| Paiement `pending` à jamais | Wave et les liens Adyen n'envoient pas de webhook à l'expiration | job de réconciliation (`GetPayment`) |
+| `payment.failed` puis paiement réussi plus tard | normal : `failed` est une tentative | n'en fais pas un échec définitif |
+| `billing.ErrAmountMismatch` | un crédit est déduit, ou montant encaissé ≠ facture | compare à `sub.InvoiceFor(n).Amount` ; passe `e.Payment.Amount` (le réel) |
+| `billing.ErrExpired` | paiement reçu après expiration ou annulation | rembourse ou `ApplyLatePayment` |
+| `billing.ErrNoPendingChange` | paiement d'un changement de plan abandonné/expiré | rembourse ou refais `ChangePlan` |
+| `Capture` Adyen refusé | montant supérieur à l'autorisé, autorisation expirée, ou `PaymentID` = id du lien au lieu de la PSP reference | utilise `Payment.TransactionID` de `payment.authorized` |
+| `refund.succeeded` sans commande retrouvée | `TransactionID` non stocké à `payment.succeeded` | stocke-le (Adyen : PSP reference ; Stripe : PaymentIntent) |
+| Événements en double en base | pas de contrainte `UNIQUE (provider, event_id)` | ajoute-la |
+| Wave : « success URL must use https » | URL de retour non https | utilise https |
+| TypeScript `invalid_response` | le backend a renvoyé autre chose que le contrat (page HTML d'un proxy, statut inconnu) | vérifie la route et le contrat (annexe C) |
+| `waitForPayment` rend `authorized` alors que tu attendais `succeeded` | l'arrêt par défaut est « le client a fini » | passe `until: (p) => isFinal(p.status)` |
+| `go build` échoue dans `providers/stripe` ou `providers/adyen` | `replace` local, `go.sum` incomplet | `go mod tidy` ; retire le `replace` après avoir taggé le cœur |
+
+## 14. Limites et points non vérifiés
+
+- **Aucun adapter n'a été exécuté contre l'API réelle de son provider** (pas de clés lors du développement). Les tests utilisent les docs, les SDK officiels et des serveurs HTTP factices.
+- **Adyen for Platforms** : les types de split `BalanceAccount` et `Commission`, et la prise en charge des frais (`PaymentFee`), ne sont pas validés sur un compte réel.
+- **Adyen `CANCEL_OR_REFUND`** : la clé `additionalData["modification.action"]` n'est pas vérifiée sur un compte réel (absente → événement ignoré). `EXPIRE` et `CAPTURE_FAILED` suivent la doc Adyen consultée.
+- **Adyen** : support du XOF et des moyens de paiement locaux à vérifier sur ton compte.
+- **Wave** : le statut de reversement `reversed` n'est pas documenté (traduit par prudence) ; aucun webhook de reversement n'existe.
+- **Stripe Connect** : disponibilité à vérifier dans le pays de tes vendeurs.
+- Non implémenté : abonnements natifs avec tokenisation (Stripe/Adyen), capture manuelle Stripe, remboursement automatique d'un crédit résiduel, Orange Money, CinetPay, annulation de reversement Wave (`/reverse`), remboursement PayDunya (pas d'API documentée).
+- Les `go.sum` de `providers/stripe` et `providers/adyen` sont incomplets : lance `go mod tidy`.
+
+## 15. Annexes : références générées depuis le code
+
+### A. API Go (`go doc -all`)
+
+#### A.1 Cœur : `github.com/noobmaisfier/pay`
+
+```text
+package pay // import "github.com/noobmaisfier/pay"
+
+Package pay est une couche d'abstraction paiement pour SaaS en Go.
+
+Le cœur ne dépend d'aucun provider ni d'aucune base de données : il définit des
+types normalisés (Money, Payment, Event), de petites interfaces par capacité
+(Provider, Refunder, Expirer...) et un Router avec fallback. Les providers
+vivent dans providers/*. La persistance reste dans ton app.
+
+VARIABLES
+
+var (
+	ErrUnsupported      = errors.New("pay: operation not supported by this provider")
+	ErrInvalidSignature = errors.New("pay: invalid webhook signature")
+	ErrIgnoredEvent     = errors.New("pay: webhook event ignored")
+	ErrNotFound         = errors.New("pay: not found")
+	ErrNoProvider       = errors.New("pay: no provider matches this request")
+	// ErrTemporary : échec transitoire pendant le traitement d'un webhook
+	// (ex. re-vérification auprès du provider impossible). WebhookHandler
+	// répond 503 pour que le provider rejoue s'il le supporte.
+	ErrTemporary = errors.New("pay: temporary failure")
+)
+    Erreurs sentinelles, à tester avec errors.Is.
+
+var ErrAmbiguous = errors.New("pay: outcome unknown, do not retry blindly")
+    ErrAmbiguous : l'issue d'un appel qui déplace de l'argent est inconnue
+    (timeout ou erreur 5xx après envoi) sur un provider SANS clé d'idempotence.
+    Ne rejoue PAS automatiquement : vérifie d'abord dans le tableau de bord du
+    provider, puis marque le reversement manuellement.
+
+
+FUNCTIONS
+
+func Currency(codes ...string) func(CheckoutRequest) bool
+    Currency matche une ou plusieurs devises.
+
+func ValidateSplits(total Money, splits []Split) error
+    ValidateSplits vérifie la cohérence des parts avec le montant total.
+
+
+TYPES
+
+type BatchParser interface {
+	ParseWebhookBatch(body []byte, header http.Header) ([]*Event, error)
+}
+    BatchParser est implémenté par les providers dont une seule requête webhook
+    peut contenir plusieurs événements (Adyen : notificationItems). Si le
+    provider l'implémente, WebhookHandler l'utilise à la place de ParseWebhook
+    et appelle OnEvent pour chaque événement, dans l'ordre. Une liste vide
+    équivaut à ErrIgnoredEvent.
+
+type CaptureRequest struct {
+	// PaymentID : référence du paiement chez le provider (Adyen : PSP reference,
+	// = Payment.TransactionID de l'événement payment.authorized).
+	PaymentID string
+	// Amount : montant à encaisser, inférieur ou égal au montant autorisé.
+	// Obligatoire : un montant implicite ferait capturer le mauvais total.
+	Amount Money
+	// Reference identifie CETTE capture : clé d'idempotence et référence côté provider.
+	// Une même Reference rejouée ne capture pas deux fois.
+	Reference string
+}
+    CaptureRequest demande l'encaissement d'un paiement autorisé.
+
+type Capturer interface {
+	Capture(ctx context.Context, req CaptureRequest) error
+}
+    Capturer encaisse un paiement autorisé (capture manuelle). L'opération
+    est asynchrone : le résultat arrive par webhook (payment.succeeded ou
+    payment.capture_failed). Attention, chez Adyen une capture partielle annule
+    le reste de l'autorisation, sauf configuration des captures partielles
+    multiples.
+
+type Checkout struct {
+	Provider  string    `json:"provider"`
+	ID        string    `json:"id"` // id de session côté provider (à stocker)
+	URL       string    `json:"url"`
+	ExpiresAt time.Time `json:"expiresAt,omitzero"` // zéro si inconnu
+}
+    Checkout est la session de paiement créée : redirige le client vers URL.
+
+type CheckoutRequest struct {
+	// Reference est l'identifiant de ta commande/facture. Obligatoire : c'est
+	// la clé qui relie le paiement provider à ta base.
+	Reference   string
+	Amount      Money
+	Description string // affiché au client quand le provider le supporte
+
+	SuccessURL string // https obligatoire pour Wave
+	CancelURL  string // "error_url" chez Wave
+
+	CustomerEmail string
+	// RestrictToPhone (E.164, ex. +221771234567) limite le paiement à ce
+	// numéro quand le provider le supporte (Wave: restrict_payer_mobile).
+	RestrictToPhone string
+
+	// Metadata est transmise aux providers qui la supportent (Stripe).
+	// Wave l'ignore : retrouve ta commande via Reference.
+	Metadata map[string]string
+
+	// IdempotencyKey évite les doublons sur retry (Stripe). Wave ne documente
+	// pas d'en-tête d'idempotence : déduplique via Reference.
+	IdempotencyKey string
+
+	// Splits répartit le paiement entre vendeurs et plateforme PENDANT
+	// l'encaissement. Réservé aux providers NativeSplitter ; sinon ErrUnsupported
+	// (jamais ignoré en silence). Voir package marketplace pour choisir le mode.
+	Splits []Split
+}
+    CheckoutRequest décrit un paiement à initier.
+
+func (r CheckoutRequest) Validate() error
+    Validate vérifie les champs communs à tous les providers.
+
+type Dispute struct {
+	ID     string
+	Amount Money
+	Reason string
+	Status DisputeStatus
+	// FundsWithdrawn : le provider a déjà débité le montant de ton solde
+	// (Adyen CHARGEBACK ; Stripe à l'ouverture). À reprendre au vendeur dans ton grand livre.
+	FundsWithdrawn bool
+	RespondBy      time.Time // date limite pour contester, zéro si inconnue
+}
+    Dispute décrit un litige / chargeback.
+
+type DisputeStatus string
+    DisputeStatus est l'état normalisé d'un litige.
+
+const (
+	DisputeOpen DisputeStatus = "open"
+	DisputeWon  DisputeStatus = "won"
+	DisputeLost DisputeStatus = "lost"
+)
+type Error struct {
+	Provider   string
+	Code       string // code provider (ex. "request-validation-error")
+	Message    string
+	HTTPStatus int
+	// Retryable : l'opération peut être retentée ou basculer sur un autre
+	// provider (réseau, 429, 5xx). Jamais vrai pour une erreur de validation.
+	Retryable bool
+	Err       error
+}
+    Error est l'erreur normalisée renvoyée par les providers.
+
+func (e *Error) Error() string
+
+func (e *Error) Unwrap() error
+
+type Event struct {
+	ID       string // unique par provider : clé d'idempotence côté app
+	Provider string
+	Type     EventType
+	Payment  Payment
+	Refund   *Refund         // événements refund.*
+	Dispute  *Dispute        // événements dispute.*
+	Raw      json.RawMessage // payload brut, à archiver (jsonb)
+}
+    Event est un webhook vérifié et normalisé.
+
+type EventType string
+    EventType est le type normalisé d'un webhook.
+
+const (
+	EventPaymentSucceeded EventType = "payment.succeeded"
+	// EventPaymentFailed signale une TENTATIVE échouée ; le checkout reste
+	// ouvert et le statut reste pending (voir Status).
+	EventPaymentFailed  EventType = "payment.failed"
+	EventPaymentExpired EventType = "payment.expired"
+
+	// Capture manuelle (Adyen) : le client a payé, les fonds sont réservés.
+	// Livre/active seulement après payment.succeeded (capture réussie).
+	EventPaymentAuthorized EventType = "payment.authorized"
+	// EventPaymentCanceled : autorisation annulée avant capture.
+	EventPaymentCanceled EventType = "payment.canceled"
+	// EventPaymentCaptureFailed : la capture a échoué, y compris APRÈS un
+	// payment.succeeded. L'argent n'est pas (ou plus) encaissé : alerte, ne livre pas.
+	// Le statut ne bouge pas ; Payment.FailureCode = "capture_failed".
+	EventPaymentCaptureFailed EventType = "payment.capture_failed"
+
+	// Remboursements : Event.Refund est renseigné, Event.Payment.TransactionID
+	// désigne le paiement d'origine. Compare Refund.Amount au montant du paiement
+	// pour distinguer total et partiel.
+	EventRefundSucceeded EventType = "refund.succeeded"
+	EventRefundFailed    EventType = "refund.failed"
+
+	// Litiges (chargebacks) : Event.Dispute est renseigné.
+	EventDisputeOpened EventType = "dispute.opened"
+	EventDisputeWon    EventType = "dispute.won"
+	EventDisputeLost   EventType = "dispute.lost"
+)
+type Expirer interface {
+	Expire(ctx context.Context, paymentID string) error
+}
+    Expirer clôture un checkout ouvert pour empêcher tout paiement ultérieur.
+
+type Money struct {
+	Amount   int64  `json:"amount"`
+	Currency string `json:"currency"` // ISO 4217, majuscules : "XOF", "EUR"
+}
+    Money est un montant en unités minimales de la devise (centimes pour EUR,
+    francs pour XOF qui n'a pas de décimales). Ne jamais utiliser de float.
+
+func EUR(cents int64) Money
+    EUR est un raccourci pour l'euro (en centimes).
+
+func New(amount int64, currency string) Money
+    New construit un Money en normalisant la devise en majuscules.
+
+func ParseDecimal(s, currency string) (Money, error)
+    ParseDecimal convertit une chaîne décimale ("10.5") en Money dans la devise
+    donnée.
+
+func XOF(amount int64) Money
+    XOF est un raccourci pour le franc CFA (UEMOA, dont le Sénégal).
+
+func (m Money) Decimal() string
+    Decimal formate le montant en chaîne décimale ("1000" pour 1000 XOF,
+    "10.50" pour 1050 centimes d'EUR). C'est le format attendu par Wave.
+
+func (m Money) Exponent() int
+    Exponent renvoie le nombre de décimales de la devise (0, 2 ou 3).
+
+func (m Money) IsPositive() bool
+    IsPositive indique si le montant est strictement positif.
+
+func (m Money) IsZero() bool
+    IsZero indique si Money est la valeur zéro (aucun montant, aucune devise).
+
+func (m Money) String() string
+
+type NativeSplitter interface {
+	CanSplit(splits []Split) bool
+}
+    NativeSplitter est implémenté par les providers qui savent répartir le
+    paiement entre plusieurs bénéficiaires PENDANT l'encaissement (Stripe
+    Connect, Adyen for Platforms). CanSplit dit si CE jeu de parts est supporté
+    (Stripe : un seul vendeur ; Adyen : plusieurs).
+
+    Un provider qui n'est pas NativeSplitter (ou pour qui CanSplit est faux)
+    refuse CheckoutRequest.Splits avec ErrUnsupported plutôt que de les ignorer
+    : perdre silencieusement la part d'un vendeur serait pire qu'une erreur.
+    Pour ceux-là, reverse après encaissement via Payouter (package marketplace).
+
+type Payment struct {
+	Provider       string    `json:"provider"`
+	ID             string    `json:"id"`                  // id de session/checkout côté provider
+	Reference      string    `json:"reference,omitempty"` // CheckoutRequest.Reference ; peut être vide dans certains webhooks
+	Amount         Money     `json:"amount,omitzero"`     // zéro si le provider ne l'a pas fourni
+	Status         Status    `json:"status"`
+	FailureCode    string    `json:"failureCode,omitempty"` // dernière tentative échouée, si connue
+	FailureMessage string    `json:"failureMessage,omitempty"`
+	TransactionID  string    `json:"transactionId,omitempty"`
+	CreatedAt      time.Time `json:"createdAt,omitzero"`
+	PaidAt         time.Time `json:"paidAt,omitzero"`
+}
+    Payment est l'état normalisé d'un paiement côté provider.
+
+    TransactionID est la clé qui relie les événements de remboursement
+    et de litige au paiement d'origine : Adyen = PSP reference, Stripe
+    = PaymentIntent, Wave = transaction_id. Stocke-la quand tu reçois
+    payment.succeeded.
+
+type Payout struct {
+	Provider       string       `json:"provider"`
+	ID             string       `json:"id"`
+	Reference      string       `json:"reference,omitempty"`
+	Amount         Money        `json:"amount"`
+	Fee            Money        `json:"fee,omitzero"` // frais prélevés en plus, si le provider les donne
+	Status         PayoutStatus `json:"status"`
+	FailureCode    string       `json:"failureCode,omitempty"`
+	FailureMessage string       `json:"failureMessage,omitempty"`
+	CreatedAt      time.Time    `json:"createdAt,omitzero"`
+}
+    Payout est l'état normalisé d'un reversement côté provider.
+
+type PayoutFinder interface {
+	FindPayoutByReference(ctx context.Context, reference string) ([]Payout, error)
+}
+    PayoutFinder retrouve des reversements par leur Reference : indispensable
+    pour réconcilier un reversement dont l'issue est inconnue (processing,
+    timeout) quand on n'a pas l'id du provider, et pour détecter un doublon.
+
+type PayoutRequest struct {
+	// Reference identifie CE reversement de façon unique et stable. Elle sert de
+	// clé d'idempotence quand le provider en a une (Wave, Stripe) : rejouer la
+	// même requête ne paie pas deux fois. Génère-la AVANT l'appel et stocke-la.
+	Reference   string
+	Amount      Money
+	Recipient   Recipient
+	Description string // ≤ 40 caractères pour Wave
+	Metadata    map[string]string
+}
+    PayoutRequest décrit un reversement.
+
+func (r PayoutRequest) Validate() error
+    Validate vérifie les champs communs à tous les providers.
+
+type PayoutStatus string
+    PayoutStatus est l'état normalisé d'un reversement.
+
+const (
+	PayoutPending   PayoutStatus = "pending"
+	PayoutSucceeded PayoutStatus = "succeeded"
+	PayoutFailed    PayoutStatus = "failed"
+	PayoutReversed  PayoutStatus = "reversed"
+)
+type Payouter interface {
+	Payout(ctx context.Context, req PayoutRequest) (*Payout, error)
+	GetPayout(ctx context.Context, id string) (*Payout, error)
+}
+    Payouter verse de l'argent à un tiers APRÈS encaissement (Wave Payout,
+    PayDunya PER, transferts Stripe Connect).
+
+type Provider interface {
+	Name() string
+	CreateCheckout(ctx context.Context, req CheckoutRequest) (*Checkout, error)
+	GetPayment(ctx context.Context, id string) (*Payment, error)
+	// ParseWebhook vérifie l'authenticité (signature) puis normalise l'événement.
+	// body doit être le corps BRUT, non re-sérialisé.
+	// Renvoie ErrInvalidSignature, ErrIgnoredEvent ou une erreur de parsing.
+	ParseWebhook(body []byte, header http.Header) (*Event, error)
+}
+    Provider est le contrat minimal que tout provider doit remplir.
+
+type Recipient struct {
+	// Account : numéro mobile E.164 (Wave), alias de compte PayDunya (email ou
+	// numéro), ou identifiant de compte connecté (Stripe : acct_...).
+	Account string `json:"account"`
+	Name    string `json:"name,omitempty"` // vérification côté provider quand supporté
+}
+    Recipient est le bénéficiaire d'un reversement.
+
+type ReferenceFinder interface {
+	FindByReference(ctx context.Context, reference string) ([]Payment, error)
+}
+    ReferenceFinder retrouve des paiements via CheckoutRequest.Reference :
+    utile pour dédupliquer avant de recréer un checkout et pour réconcilier.
+
+type Refund struct {
+	ID     string
+	Amount Money
+	Reason string // motif du provider, si connu
+}
+    Refund décrit un remboursement.
+
+type Refunder interface {
+	Refund(ctx context.Context, paymentID string, amount *Money) error
+}
+    Refunder rembourse un paiement. amount nil = remboursement total.
+    Un provider qui ne sait rembourser qu'en total renvoie ErrUnsupported quand
+    amount != nil.
+
+type Router struct {
+	// Has unexported fields.
+}
+    Router choisit le provider selon des règles et bascule sur le suivant en cas
+    d'erreur retryable (réseau, 429, 5xx). Les règles sont évaluées dans l'ordre
+    : la première qui matche gagne.
+
+    Multi-tenant : crée un Router par tenant (avec les credentials du marchand)
+    et garde-le en cache côté app.
+
+func NewRouter(providers ...Provider) *Router
+    NewRouter enregistre les providers disponibles.
+
+func (r *Router) CreateCheckout(ctx context.Context, req CheckoutRequest) (*Checkout, error)
+    CreateCheckout choisit le provider et crée le checkout. Erreurs :
+    ErrNoProvider si aucune règle ne matche ; sinon la dernière erreur.
+
+func (r *Router) Default(providers ...string) *Router
+    Default ajoute une règle qui matche toujours (à mettre en dernier).
+
+func (r *Router) Provider(name string) (Provider, error)
+    Provider renvoie un provider par nom (pour GetPayment, ParseWebhook,
+    Refund...).
+
+func (r *Router) Route(match func(CheckoutRequest) bool, providers ...string) *Router
+    Route ajoute une règle. Les noms de providers sont essayés dans l'ordre.
+
+type Rule struct {
+	Match     func(CheckoutRequest) bool
+	Providers []string
+}
+    Rule associe une condition à une liste ordonnée de providers (fallback).
+
+type Split struct {
+	Role SplitRole `json:"role"`
+	// Account : identifiant du bénéficiaire CHEZ LE PROVIDER (Stripe : acct_...,
+	// Adyen : balance account id). Vide pour la part de la plateforme.
+	Account string `json:"account,omitempty"`
+	Amount  Money  `json:"amount"`
+	// Reference est répétée au provider quand il le supporte (ligne de commande, vendeur...).
+	Reference string `json:"reference,omitempty"`
+}
+    Split est une part d'un paiement. Les parts doivent totaliser exactement le
+    montant du checkout.
+
+type SplitRole string
+    SplitRole identifie le bénéficiaire d'une part d'un paiement.
+
+const (
+	SplitSeller   SplitRole = "seller"
+	SplitPlatform SplitRole = "platform" // ta commission
+)
+type Status string
+    Status est l'état normalisé d'un paiement.
+
+        pending    → authorized | succeeded | expired | failed | canceled
+        authorized → succeeded | canceled | expired      (capture manuelle : fonds réservés, pas encore encaissés)
+        succeeded  → refunded
+        expired | failed | canceled → succeeded          (l'argent reçu l'emporte toujours, cf. CanTransitionTo)
+
+    Un échec de tentative (EventPaymentFailed) ne change PAS le statut :
+    chez Wave comme chez Stripe le client peut réessayer sur le même checkout.
+    Le statut d'échec définitif est expired (ou failed quand le provider
+    l'annonce explicitement comme terminal).
+
+const (
+	StatusPending Status = "pending"
+	// StatusAuthorized : le client a payé mais les fonds ne sont que RÉSERVÉS
+	// (capture manuelle). Rien n'est encaissé tant que Capturer.Capture n'a pas abouti.
+	StatusAuthorized Status = "authorized"
+	StatusSucceeded  Status = "succeeded"
+	StatusFailed     Status = "failed"
+	StatusExpired    Status = "expired"
+	// StatusCanceled : l'autorisation a été annulée (Voider.Void) avant capture.
+	StatusCanceled Status = "canceled"
+	StatusRefunded Status = "refunded"
+)
+func (s Status) CanTransitionTo(to Status) bool
+    CanTransitionTo protège contre les webhooks en désordre ou en double (les
+    providers garantissent "au moins une fois", pas l'ordre).
+
+    Exception voulue : un succès confirmé par le provider est toujours accepté,
+    même après failed/expired. Refuser un paiement réellement encaissé (facture
+    annulée côté client puis payée quand même, notification en retard...) ferait
+    disparaître de l'argent ; mieux vaut le voir et le traiter (remboursement ou
+    livraison).
+
+func (s Status) Final() bool
+    Final indique qu'aucune transition normale ne sort de cet état (hors
+    remboursement d'un paiement réussi).
+
+type Voider interface {
+	Void(ctx context.Context, paymentID, reference string) error
+}
+    Voider annule une autorisation non capturée (libère les fonds du client).
+    reference sert d'idempotence et de référence côté provider.
+
+type WebhookHandler struct {
+	Resolve func(r *http.Request) (Provider, error)
+	OnEvent func(ctx context.Context, e *Event) error
+	// MaxBody limite la taille du corps lu (défaut 1 Mio).
+	MaxBody int64
+	Logger  *slog.Logger
+}
+    WebhookHandler est un http.Handler générique pour tous les providers.
+
+        mux.Handle("POST /webhooks/{provider}", &pay.WebhookHandler{
+            Resolve: func(r *http.Request) (pay.Provider, error) {
+                return router.Provider(r.PathValue("provider"))
+            },
+            OnEvent: svc.HandlePaymentEvent,
+        })
+
+    Codes renvoyés : 401 signature invalide, 200 événement ignoré ou traité,
+    503 échec transitoire (ErrTemporary), 500 si OnEvent échoue (le provider
+    rejouera le webhook s'il le supporte).
+
+    OnEvent doit être rapide (Wave attend une réponse en moins de 5 s) et
+    idempotent : insère Event.ID dans une table avec clé unique (provider,
+    id) et ignore silencieusement les doublons.
+
+func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
+
+type WebhookResponder interface {
+	WebhookAck() []byte
+}
+    WebhookResponder permet à un provider d'imposer le corps de sa réponse de
+    succès. Adyen exige "[accepted]" sur chaque notification, y compris celles
+    qu'on ignore, sinon il rejoue puis finit par désactiver le webhook.
+```
+
+#### A.2 `billing`
+
+```text
+package billing // import "github.com/noobmaisfier/pay/billing"
+
+Package billing gère les abonnements : calendrier de facturation, factures,
+relances, délai de grâce et accès. Il est PUR : ni base de données, ni horloge
+cachée, ni réseau. Ton app charge la Subscription, appelle ces fonctions avec
+`now`, exécute les Actions renvoyées et sauvegarde le résultat.
+
+Modèle pensé pour Wave, PayDunya et Adyen Pay by Link, qui n'ont PAS de
+prélèvement automatique : chaque période est une facture payée par un lien
+(Charge), générée quelques jours avant l'échéance, relancée si besoin.
+Les providers avec récurrence native (cartes) peuvent s'y brancher en payant la
+facture hors session ; la logique de calendrier reste la même.
+
+VARIABLES
+
+var (
+	ErrWrongSubscription = errors.New("billing: reference belongs to another subscription")
+	// ErrExpired : paiement reçu pour un abonnement expiré ou annulé. L'argent est
+	// bien encaissé : soit tu rembourses (pay.Refunder), soit tu appelles
+	// ApplyLatePayment pour le réactiver. Ne l'ignore jamais.
+	ErrExpired        = errors.New("billing: subscription expired or canceled")
+	ErrOutOfOrder     = errors.New("billing: period paid before the previous ones")
+	ErrAmountMismatch = errors.New("billing: paid amount differs from the invoice")
+	// ErrNoPendingChange : paiement reçu pour la facture d'un changement de plan qui
+	// n'est plus en attente (annulé ou expiré). L'argent est encaissé : rembourse-le,
+	// ou refais ChangePlan puis applique le paiement.
+	ErrNoPendingChange = errors.New("billing: payment for a plan change that is no longer pending")
+
+	ErrSamePlan           = errors.New("billing: already on this plan")
+	ErrCurrencyChange     = errors.New("billing: a plan change cannot change the currency")
+	ErrNotChangeable      = errors.New("billing: subscription cannot change plan in its current state")
+	ErrInvoiceOutstanding = errors.New("billing: an invoice is outstanding, pay or let it expire first")
+	ErrChangePending      = errors.New("billing: a plan change is already waiting for payment")
+)
+    Erreurs de ApplyPayment et ChangePlan.
+
+
+FUNCTIONS
+
+func Charge(ctx context.Context, c Creator, inv Invoice, o ChargeOptions) (*pay.Checkout, error)
+    Charge crée le lien de paiement d'une facture. La Reference est celle de la
+    facture, donc payment.succeeded te la rend et ApplyPayment fait le reste.
+
+func ParseReference(ref string) (subID string, epoch, period int, ok bool)
+    ParseReference décode une référence de facture. ok=false si ce n'est pas une
+    référence d'abonnement (ex. une commande normale).
+
+func Reference(subID string, epoch, period int) string
+    Reference : "sub_<id>_<epoch>_<période>". Alphanumérique + underscores,
+    donc acceptée par tous les providers (Stripe est le plus strict).
+
+
+TYPES
+
+type Action struct {
+	Type    ActionType
+	Invoice Invoice
+}
+    Action est une tâche à exécuter par ton app après Evaluate.
+
+type ActionType string
+    ActionType dit ce que ton app doit faire.
+
+const (
+	// ActionIssueInvoice : crée un lien de paiement (Charge) et envoie-le au client.
+	ActionIssueInvoice ActionType = "issue_invoice"
+	// ActionSendReminder : relance le client (renvoie le lien, ou recrées-en un si expiré).
+	ActionSendReminder ActionType = "send_reminder"
+	// ActionExpire : coupe l'accès et préviens le client.
+	ActionExpire ActionType = "expire"
+	// ActionPaidByCredit : la facture (montant 0) est réglée par le crédit, sans paiement.
+	// Enregistre-la ; il n'y a rien à encaisser.
+	ActionPaidByCredit ActionType = "paid_by_credit"
+	// ActionChangeExpired : la facture d'un changement de plan n'a pas été payée à temps.
+	// L'abonnement reste sur son plan ; expire le lien de paiement (pay.Expirer).
+	ActionChangeExpired ActionType = "change_expired"
+)
+type ChangeOptions struct {
+	Timing ChangeTiming
+	// NoProration : pas de crédit pour le temps non utilisé (le client paie le
+	// nouveau prix en entier, l'ancien temps est perdu). Rarement souhaitable.
+	NoProration bool
+}
+    ChangeOptions règle ChangePlan.
+
+type ChangeTiming int
+    ChangeTiming choisit quand un changement de plan prend effet.
+
+const (
+	// TimingAuto : immédiat si le nouveau plan coûte plus cher par jour (upgrade),
+	// fin de période sinon (downgrade).
+	TimingAuto ChangeTiming = iota
+	TimingImmediate
+	TimingAtPeriodEnd
+)
+type ChargeOptions struct {
+	SuccessURL    string
+	CancelURL     string
+	CustomerEmail string
+}
+    ChargeOptions complète une facture pour créer le lien de paiement.
+
+type Creator interface {
+	CreateCheckout(ctx context.Context, req pay.CheckoutRequest) (*pay.Checkout, error)
+}
+    Creator est satisfait par *pay.Router (et par tout pay.Provider).
+
+type Interval string
+    Interval est l'unité de la périodicité d'un plan.
+
+const (
+	Day   Interval = "day"
+	Week  Interval = "week"
+	Month Interval = "month"
+	Year  Interval = "year"
+)
+type Invoice struct {
+	Reference      string // = CheckoutRequest.Reference ; ParseReference la décode
+	SubscriptionID string
+	Period         int
+	PeriodStart    time.Time
+	PeriodEnd      time.Time
+	Amount         pay.Money
+	Description    string
+}
+    Invoice est la facture d'une période.
+
+type Plan struct {
+	ID        string
+	Name      string
+	Price     pay.Money
+	Interval  Interval
+	Every     int // tous les N intervalles (0 = 1)
+	TrialDays int // essai gratuit avant la première facture
+}
+    Plan est une offre récurrente.
+
+func (p Plan) Validate() error
+    Validate vérifie le plan.
+
+type PlanChange struct {
+	To        Plan
+	At        time.Time // programmé : fin de la période payée ; immédiat : instant du changement
+	Scheduled bool
+	// Unused : crédit pour le temps non utilisé de l'ancien plan (immédiat).
+	Unused int64
+	// Due : montant à payer maintenant (immédiat). Zéro = appliqué sans paiement.
+	Due pay.Money
+	// NewCredit : solde de crédit une fois le changement appliqué.
+	NewCredit int64
+	// Reference de la facture du changement (Epoch+1, période 0), vide si Due est zéro.
+	Reference string
+}
+    PlanChange est un changement de plan en attente.
+
+    Deux sortes :
+      - Scheduled : prend effet à la fin de la période payée, sans prorata ni
+        remboursement (cas d'un downgrade). Aucune facture avant l'échéance.
+      - immédiat : l'abonné change tout de suite. Le temps non utilisé de
+        l'ancien plan est converti en crédit et déduit de la première facture
+        du nouveau. Si ce reste dû est positif, le changement n'a lieu QU'À LA
+        RÉCEPTION DU PAIEMENT (sans carte enregistrée, on ne peut pas passer un
+        client sur un plan supérieur avant qu'il ait payé).
+
+type Policy struct {
+	// InvoiceLead : la facture de la période suivante est émise à cette durée
+	// avant l'échéance (défaut 3 jours).
+	InvoiceLead time.Duration
+	// ReminderOffsets : relances APRÈS l'échéance (défaut 0, 2 j, 5 j).
+	ReminderOffsets []time.Duration
+	// Grace : au-delà, l'abonnement expire (défaut 7 jours après l'échéance).
+	Grace time.Duration
+	// AccessDuringGrace : l'abonné garde l'accès pendant la grâce (défaut true côté
+	// DefaultPolicy).
+	AccessDuringGrace bool
+	// IncompleteTTL : délai pour payer la toute première facture sans essai (défaut 48 h).
+	IncompleteTTL time.Duration
+	// ChangeTTL : durée pendant laquelle la facture d'un changement de plan immédiat
+	// peut être payée avant d'être abandonnée (défaut 48 h).
+	ChangeTTL time.Duration
+}
+    Policy règle le calendrier de relance.
+
+func DefaultPolicy() Policy
+    DefaultPolicy est un réglage raisonnable pour du mobile money.
+
+type Status string
+    Status est l'état persistable d'un abonnement (utile pour tes requêtes SQL).
+
+const (
+	StatusIncomplete Status = "incomplete" // première facture en attente (pas d'essai)
+	StatusTrialing   Status = "trialing"
+	StatusActive     Status = "active"
+	StatusPastDue    Status = "past_due" // échéance passée, dans le délai de grâce
+	StatusExpired    Status = "expired"  // non payé au-delà de la grâce : accès coupé
+	StatusCanceled   Status = "canceled"
+)
+type Subscription struct {
+	ID         string
+	CustomerID string
+	Plan       Plan
+	Status     Status
+
+	Anchor    time.Time // début de la période 0 (après l'essai)
+	TrialEnd  time.Time // zéro si pas d'essai
+	CreatedAt time.Time
+	// Epoch numérote les "phases" du calendrier : il augmente à chaque Reactivate et
+	// à chaque changement de plan qui redémarre le calendrier. Il rend les
+	// références de facture uniques même quand la période repart de zéro.
+	Epoch int
+	// Carry : fin de couverture reportée de la phase précédente (changement de plan
+	// programmé). Zéro pour un abonnement qui n'a jamais été payé.
+	Carry time.Time
+	// Credit : solde de crédit (unités minimales de la devise du plan), déduit
+	// automatiquement des prochaines factures (temps non utilisé d'un ancien plan).
+	Credit int64
+	// Pending : changement de plan en attente (programmé, ou immédiat en attente de paiement).
+	Pending *PlanChange
+
+	PaidPeriods     int // périodes payées, de façon contiguë depuis 0
+	InvoicedPeriods int // périodes pour lesquelles une facture a été émise
+	RemindersSent   int // relances envoyées pour la période impayée en cours
+
+	CancelAtPeriodEnd bool
+	CanceledAt        time.Time
+}
+    Subscription est l'état d'un abonnement. C'est une valeur : les fonctions la
+    renvoient modifiée, ne la mutent pas.
+
+func New(id, customerID string, plan Plan, start time.Time) (Subscription, error)
+    New crée un abonnement. Avec essai : trialing, première facture à la fin de
+    l'essai. Sans essai : incomplete, première facture immédiate (Evaluate).
+
+func (s Subscription) ApplyLatePayment(now time.Time, paid pay.Money) (Subscription, error)
+    ApplyLatePayment réactive un abonnement expiré ou annulé à partir d'un
+    paiement reçu après coup : le calendrier repart de `now` (nouvelle
+    Epoch) et la première période est payée. À utiliser quand ApplyPayment
+    renvoie ErrExpired et que tu choisis de garder le client plutôt que de le
+    rembourser.
+
+func (s Subscription) ApplyPayment(ref string, paid pay.Money) (Subscription, bool, error)
+    ApplyPayment enregistre le paiement de la facture `ref` (reçu via
+    payment.succeeded). Idempotent : une période déjà payée renvoie (s, false,
+    nil), donc un webhook rejoué est sans effet. paid doit égaler le montant de
+    la facture (prix net du crédit déduit, ou montant d'un changement de plan) :
+    vérifie ce que le provider a réellement encaissé, pas ce que tu avais
+    demandé.
+
+func (s Subscription) Cancel(now time.Time, atPeriodEnd bool) Subscription
+    Cancel annule l'abonnement. atPeriodEnd : il reste actif jusqu'à la fin de
+    la période payée et plus aucune facture n'est émise. Sinon : annulation
+    immédiate (aucun remboursement calculé ici : fais-le avec pay.Refunder).
+
+func (s Subscription) CancelPendingChange() Subscription
+    CancelPendingChange abandonne un changement de plan en attente (programmé,
+    ou immédiat non payé). Pour un changement immédiat, expire aussi le lien de
+    paiement : un paiement tardif donnerait ErrNoPendingChange.
+
+func (s Subscription) ChangePlan(now time.Time, to Plan, o ChangeOptions) (Subscription, *Invoice, error)
+    ChangePlan change le plan de l'abonné.
+
+      - Pendant l'essai : le plan est simplement remplacé (aucun prorata,
+        aucune facture).
+      - Programmé (fin de période) : (s, nil, nil), le changement s'applique
+        tout seul dans Evaluate, juste avant la facture suivante.
+      - Immédiat : si le crédit du temps non utilisé couvre le nouveau prix,
+        le changement est appliqué tout de suite et (s, nil, nil) est renvoyé ;
+        sinon renvoie la facture du reste à payer. L'abonné reste sur son
+        ancien plan jusqu'à ApplyPayment de cette facture (ou ChangeTTL,
+        ou CancelPendingChange).
+
+    Refusé si une facture est en attente, si une annulation est programmée, si
+    la devise change, ou si l'abonnement n'est ni en essai ni actif et couvert.
+
+func (s Subscription) Evaluate(now time.Time, p Policy) (Subscription, []Action)
+    Evaluate fait avancer l'abonnement à l'instant `now` : met à jour Status et
+    les compteurs, et renvoie les actions à exécuter. Appelle-le périodiquement
+    (cron horaire) sur les abonnements non terminaux, puis sauvegarde le
+    résultat. Idempotent : un second appel au même `now` ne renvoie aucune
+    action. Une Policy vide équivaut à DefaultPolicy().
+
+func (s Subscription) HasAccess(now time.Time, p Policy) bool
+    HasAccess dit si l'abonné doit avoir accès au service à l'instant now.
+
+func (s Subscription) InvoiceFor(n int) Invoice
+    InvoiceFor construit la facture de la période n. La période à payer ensuite
+    (n == PaidPeriods) est nette du crédit disponible ; une facture à zéro est
+    réglée par le crédit sans paiement (Evaluate émet alors ActionPaidByCredit).
+
+func (s Subscription) PaidThrough() time.Time
+    PaidThrough est la fin de la couverture payée : fin de la dernière période
+    payée, ou Carry tant que la première période d'une nouvelle phase n'est pas
+    payée. Zéro si l'abonnement n'a jamais été payé.
+
+func (s Subscription) PeriodEnd(n int) time.Time
+
+func (s Subscription) PeriodStart(n int) time.Time
+    PeriodStart / PeriodEnd bornent la période n.
+
+func (s Subscription) Reactivate(now time.Time) Subscription
+    Reactivate relance un abonnement expiré ou annulé : le calendrier repart
+    de `now`, avec une nouvelle Epoch (références de facture neuves). L'ancien
+    essai n'est pas rendu.
+```
+
+#### A.3 `marketplace`
+
+```text
+package marketplace // import "github.com/noobmaisfier/pay/marketplace"
+
+Package marketplace calcule les commissions, répartit les paiements entre
+vendeurs et plateforme, choisit entre split natif et redistribution après
+encaissement, et produit les écritures d'un grand livre.
+
+Tout est pur : aucune base de données, aucun appel réseau. Ton app persiste les
+Entry avec ses propres requêtes (clé unique sur Entry.Key = idempotence).
+
+CONSTANTS
+
+const PlatformAccount = "platform"
+    PlatformAccount est le compte de la plateforme (commissions).
+
+
+VARIABLES
+
+var ErrNoSettlement = errors.New("marketplace: no way to pay sellers with these providers")
+    ErrNoSettlement : ni split natif ni reversement possible avec ces providers.
+
+var ErrStillPending = errors.New("marketplace: payout still pending")
+    ErrStillPending : le délai est écoulé et le reversement est toujours en
+    cours. Ce n'est pas un échec : confie-le à ReconcilePayouts.
+
+
+FUNCTIONS
+
+func Allocate(total int64, weights []int64) ([]int64, error)
+    Allocate répartit total proportionnellement à weights, en entiers, par la
+    méthode du plus fort reste : la somme du résultat vaut exactement total.
+
+func Available(entries []Entry, account, currency string, now time.Time, hold time.Duration) int64
+    Available est ce qu'un compte peut se faire reverser maintenant : les
+    crédits (ventes, litiges gagnés...) ne comptent qu'après `hold` (délai de
+    sécurité pour absorber remboursements et litiges), les débits comptent tout
+    de suite. Jamais négatif.
+
+func Balance(entries []Entry, currency string) map[string]int64
+    Balance additionne les écritures par compte pour une devise. En production,
+    fais la même somme en SQL (SUM(amount) GROUP BY account) : c'est la même
+    règle.
+
+func ScheduledPayout(sellerID, account, periodKey string, available, minimum pay.Money) (*pay.PayoutRequest, bool)
+    ScheduledPayout prépare un reversement périodique (ex. chaque semaine) si le
+    disponible atteint le minimum : en regroupant, tu paies moins de frais chez
+    Wave. periodKey rend la Reference stable pour la période ("2026-W50").
+
+func SellerAccount(id string) string
+    SellerAccount nomme le compte d'un vendeur.
+
+func WaitForPayout(ctx context.Context, p pay.Payouter, id string, o WaitOptions) (*pay.Payout, error)
+    WaitForPayout relit un reversement jusqu'à un état terminal. À utiliser
+    juste après Payouter.Payout quand il répond "processing" (Wave). Si le délai
+    est dépassé, renvoie le dernier état connu avec ErrStillPending.
+
+
+TYPES
+
+type Entry struct {
+	Key     string
+	Account string
+	Kind    Kind
+	Amount  pay.Money
+	Ref     string // commande, remboursement, litige ou reversement concerné
+	At      time.Time
+}
+    Entry est une écriture du grand livre. Amount est signé : positif = ce que
+    la plateforme doit en plus au compte (ou son revenu pour PlatformAccount),
+    négatif = ce qui est repris ou déjà versé.
+
+    Key est déterministe : mets-la sous contrainte UNIQUE. Rejouer un webhook ou
+    recalculer les écritures redonne les mêmes clés, donc rien n'est compté deux
+    fois.
+
+func DisputeEntries(orderRef, disputeID string, shares []Share, amount, providerFee pay.Money, at time.Time) ([]Entry, error)
+    DisputeEntries : à dispute.opened avec fonds débités
+    (Dispute.FundsWithdrawn), reprend le montant au(x) vendeur(s) au prorata,
+    plus les frais de litige du provider si tu les leur répercutes (providerFee
+    peut être zéro). La plateforme n'encaisse rien : c'est une perte reportée
+    sur le vendeur.
+
+func DisputeWonEntries(orderRef, disputeID string, shares []Share, amount, providerFee pay.Money, at time.Time) ([]Entry, error)
+    DisputeWonEntries : à dispute.won, restitue exactement ce que DisputeEntries
+    a repris.
+
+func PayoutEntry(payoutRef, sellerID string, amount pay.Money, at time.Time) Entry
+    PayoutEntry : quand un reversement part (ou réussit), débite le vendeur.
+
+func PayoutReversedEntry(payoutRef, sellerID string, amount pay.Money, at time.Time) Entry
+    PayoutReversedEntry : si le provider annule le reversement, recrédite le
+    vendeur.
+
+func RefundEntries(orderRef, refundID string, shares []Share, refund pay.Money, policy RefundPolicy, at time.Time) ([]Entry, error)
+    RefundEntries : à refund.succeeded, répartit le remboursement entre les
+    vendeurs au prorata de leur brut, puis reprend à chacun sa part, nette de la
+    commission restituée par la plateforme. refundID rend les clés uniques.
+
+func SaleEntries(orderRef string, shares []Share, at time.Time) []Entry
+    SaleEntries : à l'encaissement (payment.succeeded), crédite chaque vendeur
+    de son net et la plateforme de sa commission.
+
+type Kind string
+    Kind classe une écriture.
+
+const (
+	KindSale            Kind = "sale"             // vendeur : + net
+	KindFee             Kind = "fee"              // plateforme : + commission
+	KindRefund          Kind = "refund"           // vendeur : − part du remboursement
+	KindRefundFee       Kind = "refund_fee"       // plateforme : − commission restituée
+	KindDispute         Kind = "dispute"          // vendeur : − litige (+ frais)
+	KindDisputeReversal Kind = "dispute_reversal" // vendeur : + litige gagné
+	KindPayout          Kind = "payout"           // vendeur : − reversement
+	KindPayoutReversed  Kind = "payout_reversed"  // vendeur : + reversement annulé
+)
+type Line struct {
+	SellerID string
+	Amount   pay.Money
+}
+    Line est une ligne de commande vendue par un vendeur.
+
+type Mode string
+    Mode dit comment les vendeurs sont payés.
+
+const (
+	// ModeNative : le provider répartit PENDANT l'encaissement (Stripe Connect,
+	// Adyen for Platforms) : passe Plan.Splits dans CheckoutRequest.Splits.
+	ModeNative Mode = "native"
+	// ModeAfterCharge : la plateforme encaisse tout, puis reverse chaque vendeur
+	// avec Payouter (Wave Payout, PayDunya PER, transferts Stripe) : exécute
+	// Plan.Transfers quand payment.succeeded arrive.
+	ModeAfterCharge Mode = "after_charge"
+)
+type Options struct {
+	// PayoutProvider paie les vendeurs en mode après-encaissement (défaut : le
+	// provider qui encaisse). Permet d'encaisser via PayDunya et de payer via Wave.
+	PayoutProvider pay.Provider
+	// ForceAfterCharge ignore le split natif même s'il est disponible.
+	ForceAfterCharge bool
+	// Description des reversements (≤ 40 caractères pour Wave).
+	Description string
+}
+    Options règle Prepare.
+
+type Order struct {
+	Reference string // = CheckoutRequest.Reference
+	Lines     []Line
+}
+    Order est une commande (éventuellement multi-vendeurs).
+
+func (o Order) Total() (pay.Money, error)
+    Total est le montant à encaisser.
+
+type PayoutRecord struct {
+	Reference string
+	Provider  string
+	// ProviderPayoutID est connu si l'appel a répondu ; vide pour un reversement
+	// "reserved" ou "ambiguous" (timeout) : on cherche alors par Reference.
+	ProviderPayoutID string
+}
+    PayoutRecord est un reversement non terminal tel que ton app l'a en base
+    (status reserved, pending ou ambiguous).
+
+type Plan struct {
+	Mode      Mode
+	Total     pay.Money
+	Shares    []Share
+	Splits    []pay.Split // ModeNative
+	Transfers []Transfer  // ModeAfterCharge
+}
+    Plan est le résultat de Prepare.
+
+func Prepare(o Order, sellers map[string]Seller, collect pay.Provider, opt Options) (*Plan, error)
+    Prepare choisit le mode de règlement pour une commande :
+     1. split natif si le provider qui encaisse le supporte pour CES parts et
+        que chaque vendeur a un compte chez lui ;
+     2. sinon reversement après encaissement via un Payouter, si chaque vendeur
+        a un compte chez le provider qui paie ;
+     3. sinon ErrNoSettlement (jamais d'abandon silencieux d'une part).
+
+    Les références de reversement sont déterministes ("po:<commande>:<vendeur>")
+    : rejouer Prepare redonne les mêmes, ce qui rend l'exécution idempotente.
+
+type Reconciliation struct {
+	Record  PayoutRecord
+	Verdict Verdict
+	Payout  *pay.Payout // état chez le provider, si trouvé
+	// Duplicate : le provider a PLUSIEURS reversements pour cette Reference et au
+	// moins deux ont abouti ou sont en cours. L'argent a peut-être été versé deux
+	// fois : alerte un humain.
+	Duplicate bool
+	Err       error
+}
+    Reconciliation est le résultat de la relecture d'un reversement.
+
+func ReconcilePayouts(ctx context.Context, providers map[string]pay.Provider, records []PayoutRecord) []Reconciliation
+    ReconcilePayouts relit chez les providers l'état de reversements non
+    terminaux. Wave n'a pas de webhook de reversement : appelle ceci depuis un
+    cron (toutes les quelques minutes) sur les reversements pending/ambiguous,
+    puis applique les verdicts dans ta base. Une erreur sur un reversement
+    n'arrête pas les autres.
+
+type RefundPolicy int
+    RefundPolicy dit ce que devient la commission quand un client est remboursé.
+
+const (
+	// FeeRefundedProportionally : la plateforme rend sa commission au prorata
+	// du remboursement (défaut, le plus courant).
+	FeeRefundedProportionally RefundPolicy = iota
+	// FeeKept : la plateforme garde sa commission ; le vendeur supporte tout.
+	FeeKept
+	// FeeRefunded : la plateforme rend sa commission en premier, jusqu'à
+	// concurrence du remboursement.
+	FeeRefunded
+)
+type Result struct {
+	Transfer Transfer
+	Payout   *pay.Payout
+	Skipped  bool // déjà réservé ailleurs
+	Err      error
+}
+    Result est l'issue d'un reversement exécuté par Execute.
+
+func Execute(ctx context.Context, plan *Plan, providers map[string]pay.Provider, claim func(ctx context.Context, reference string) (bool, error)) []Result
+    Execute exécute les reversements d'un plan avec les providers fournis (clé =
+    nom). Pour chaque transfert, appelle claim AVANT de payer :
+
+        claim(ctx, reference) → (true, nil)  : tu as réservé cette Reference (INSERT ... ON CONFLICT DO NOTHING
+                                               réussi) : on paie ;
+                                (false, nil) : déjà réservée par un autre passage : on saute.
+
+    C'est ton idempotence, adossée à ta base : sans elle, un retry de webhook
+    paierait deux fois sur un provider sans clé d'idempotence (PayDunya).
+    Les résultats sont renvoyés dans l'ordre ; une erreur n'arrête pas les
+    autres vendeurs. En cas d'erreur pay.ErrAmbiguous, ne rejoue pas avant
+    vérification.
+
+type Rule struct {
+	Rate  int64
+	Fixed int64
+	Min   int64
+	Max   int64
+}
+    Rule est une règle de commission : Rate (points de base, 1000 = 10 %) +
+    Fixed (unités minimales, une fois par vendeur et par commande), bornée par
+    Min et Max (0 = pas de borne). La commission ne dépasse jamais le brut.
+
+func (r Rule) Fee(gross int64) int64
+    Fee calcule la commission sur gross, en entiers, arrondie à l'unité la plus
+    proche (0,5 vers le haut), sans débordement.
+
+type Seller struct {
+	ID   string
+	Rule Rule
+	// Accounts : identifiant du bénéficiaire par provider. Stripe : acct_... ;
+	// Adyen : balance account id ; Wave : numéro E.164 ; PayDunya : alias du compte.
+	Accounts map[string]string
+	Name     string // pour la vérification du nom chez Wave
+}
+    Seller décrit un vendeur : sa règle de commission et ses comptes chez chaque
+    provider (clé = pay.Provider.Name()).
+
+type Share struct {
+	SellerID string
+	Gross    pay.Money
+	Fee      pay.Money // commission de la plateforme
+	Net      pay.Money // ce qui revient au vendeur
+}
+    Share est la part d'un vendeur sur une commande : Gross = Fee + Net.
+
+func Split(o Order, rule func(sellerID string) Rule) ([]Share, error)
+    Split calcule les parts par vendeur (ordre stable : par identifiant).
+    La commission porte sur le brut TOTAL du vendeur dans la commande, pas ligne
+    par ligne, donc Fixed n'est compté qu'une fois.
+
+type Transfer struct {
+	SellerID string
+	Provider string // nom du provider qui paie
+	Request  pay.PayoutRequest
+}
+    Transfer est un reversement à exécuter après encaissement.
+
+type Verdict string
+    Verdict est ce que la relecture permet de conclure.
+
+const (
+	// VerdictSucceeded : l'argent est parti. Marque le reversement succeeded.
+	VerdictSucceeded Verdict = "succeeded"
+	// VerdictFailed : il n'est pas parti (ou a été annulé). Marque-le failed ET
+	// recrédite le vendeur avec PayoutReversedEntry si tu l'avais débité.
+	VerdictFailed Verdict = "failed"
+	// VerdictPending : toujours en cours chez le provider. Relis plus tard.
+	VerdictPending Verdict = "pending"
+	// VerdictNotFound : le provider ne connaît pas cette Reference. Avec un provider
+	// idempotent (Wave, Stripe) tu peux rejouer le MÊME PayoutRequest sans risque ;
+	// sinon vérifie à la main avant (PayDunya).
+	VerdictNotFound Verdict = "not_found"
+	// VerdictUnknown : impossible de relire (provider sans lecture, erreur réseau).
+	VerdictUnknown Verdict = "unknown"
+)
+type WaitOptions struct {
+	Interval time.Duration // première pause (défaut 1 s) ; ×1,5 jusqu'à MaxInterval
+	Max      time.Duration // pause maximale (défaut 5 s)
+	Timeout  time.Duration // durée totale (défaut 30 s)
+	// Injectables pour les tests.
+	Sleep func(ctx context.Context, d time.Duration) error
+	Now   func() time.Time
+}
+    WaitOptions règle WaitForPayout.
+```
+
+#### A.4 `payhttp`
+
+```text
+package payhttp // import "github.com/noobmaisfier/pay/payhttp"
+
+Package payhttp expose deux handlers net/http, prêts à monter, que le client
+TypeScript (client-ts/) sait appeler : créer un checkout et relire un paiement.
+
+    mux.Handle("POST /api/pay/checkouts", payhttp.CheckoutHandler(router, resolve))
+    mux.Handle("GET /api/pay/payments/{provider}/{id}", payhttp.PaymentHandler(router, authorize))
+
+Règle de sécurité centrale : le navigateur n'envoie JAMAIS un prix. Il envoie
+une intention opaque ({"orderId": "..."}) ; ton CheckoutResolver relit la
+commande dans ta base, vérifie que l'utilisateur en est propriétaire et décide
+du montant. De même, PaymentHandler exige un Authorize : sans lui, n'importe qui
+pourrait lire n'importe quel paiement en devinant un id.
+
+FUNCTIONS
+
+func CheckoutHandler(c Creator, resolve CheckoutResolver, opts ...Options) http.Handler
+    CheckoutHandler : POST → 201 + pay.Checkout en JSON.
+
+func PaymentHandler(l Lookup, authorize Authorize, opts ...Options) http.Handler
+    PaymentHandler : GET → 200 + pay.Payment en JSON. Le mux doit déclarer
+    {provider} et {id} dans le motif.
+
+
+TYPES
+
+type Authorize func(ctx context.Context, r *http.Request, provider, paymentID string) error
+    Authorize vérifie que l'appelant a le droit de lire ce paiement.
+
+type CheckoutResolver func(ctx context.Context, r *http.Request, body json.RawMessage) (pay.CheckoutRequest, error)
+    CheckoutResolver transforme l'intention du client en requête de paiement.
+    body est le JSON brut envoyé par le client. Authentifie l'utilisateur ici
+    (cookie, JWT...) et renvoie *Error pour refuser.
+
+type Creator interface {
+	CreateCheckout(ctx context.Context, req pay.CheckoutRequest) (*pay.Checkout, error)
+}
+    Creator est satisfait par *pay.Router.
+
+type Error struct {
+	Status  int    // code HTTP (400, 401, 403, 404, 409, 422...)
+	Code    string // code stable pour le client (ex. "order_already_paid")
+	Message string
+}
+    Error est une erreur que ton code renvoie volontairement au client. Toute
+    autre erreur est traduite sans fuite d'informations internes.
+
+func (e *Error) Error() string
+
+type Lookup interface {
+	Provider(name string) (pay.Provider, error)
+}
+    Lookup est satisfait par *pay.Router.
+
+type Options struct {
+	Logger  *slog.Logger
+	MaxBody int64 // défaut 64 Kio
+}
+    Options communes aux handlers.
+```
+
+#### A.5 `providers/wave`
+
+```text
+package wave // import "github.com/noobmaisfier/pay/providers/wave"
+
+Package wave est l'adapter Wave (Checkout API) pour le package pay.
+Wave n'a pas de SDK Go officiel : on parle directement à l'API REST
+(https://docs.wave.com/checkout), en stdlib uniquement.
+
+CONSTANTS
+
+const (
+	Name           = "wave"
+	DefaultBaseURL = "https://api.wave.com"
+)
+
+TYPES
+
+type Client struct {
+	// Has unexported fields.
+}
+    Client implémente pay.Provider, pay.Refunder, pay.Expirer,
+    pay.ReferenceFinder et pay.Payouter.
+
+func New(cfg Config) (*Client, error)
+    New valide la config et construit le client.
+
+func (c *Client) CreateCheckout(ctx context.Context, req pay.CheckoutRequest) (*pay.Checkout, error)
+    CreateCheckout crée une session Wave. Redirige le client vers Checkout.URL
+    dans son navigateur (jamais dans une webview : le retour vers l'app Wave
+    échouerait). Metadata et IdempotencyKey sont ignorés (non supportés par
+    Wave).
+
+func (c *Client) Expire(ctx context.Context, paymentID string) error
+    Expire clôture un checkout ouvert (409 si déjà complété ou expiré).
+
+func (c *Client) FindByReference(ctx context.Context, reference string) ([]pay.Payment, error)
+    FindByReference retrouve les checkouts créés avec cette Reference.
+
+func (c *Client) FindPayoutByReference(ctx context.Context, reference string) ([]pay.Payout, error)
+    FindPayoutByReference retrouve les reversements créés avec cette Reference
+    (client_reference). Plus d'un résultat = doublon à investiguer.
+
+func (c *Client) GetPayment(ctx context.Context, id string) (*pay.Payment, error)
+    GetPayment relit un checkout par son id ("cos-..."). C'est l'outil de
+    réconciliation : Wave peut perdre, doubler ou désordonner des webhooks,
+    et n'en envoie aucun à l'expiration d'un checkout.
+
+func (c *Client) GetPayout(ctx context.Context, id string) (*pay.Payout, error)
+    GetPayout relit un reversement par son id ("pt-...").
+
+func (c *Client) Name() string
+
+func (c *Client) ParseWebhook(body []byte, h http.Header) (*pay.Event, error)
+    ParseWebhook vérifie puis normalise un webhook Wave. Passe le corps BRUT :
+    re-sérialiser le JSON change les octets et invalide la signature.
+
+    Événements gérés : checkout.session.completed → payment.succeeded,
+    checkout.session.payment_failed → payment.failed (tentative,
+    statut pending). Wave envoie aussi les événements du wallet entier
+    (merchant.payment_received, b2b.*...) : ils renvoient pay.ErrIgnoredEvent.
+
+func (c *Client) Payout(ctx context.Context, req pay.PayoutRequest) (*pay.Payout, error)
+    Payout envoie de l'argent à un numéro Wave (API Payout, synchrone).
+    Le bénéficiaire reçoit exactement Amount ; Wave prélève ses frais EN PLUS
+    sur ton solde (Payout.Fee). Recipient.Account = numéro E.164 (+221...),
+    dans le même pays que ton wallet Business.
+
+    Wave n'envoie AUCUN webhook pour les reversements (sa liste d'événements ne
+    contient que checkout, B2B/merchant reçus et remittance) : un reversement
+    "processing" se suit par relecture (GetPayout, FindPayoutByReference,
+    ou marketplace.WaitForPayout / ReconcilePayouts).
+
+    Rejouer le même PayoutRequest (même Reference) est sûr : la clé
+    d'idempotence est dérivée de la Reference, donc un retry après timeout ne
+    paie pas deux fois.
+
+func (c *Client) Refund(ctx context.Context, paymentID string, amount *pay.Money) error
+    Refund rembourse intégralement un paiement. Wave ne supporte pas les
+    remboursements partiels : amount doit être nil, sinon pay.ErrUnsupported.
+    Rejouer l'appel est sans effet (Wave renvoie 200 sans créer de transaction).
+
+type Config struct {
+	// APIKey : clé "wave_sn_prod_..." du Business Portal. Obligatoire.
+	APIKey string
+	// SigningSecret : secret "wave_sn_AKS_..." si la clé a le request signing
+	// activé (recommandé : une clé fuitée ne suffit plus à appeler l'API).
+	SigningSecret string
+	// WebhookSecret : secret du webhook ("wave_sn_WHS_..." en mode signing
+	// secret, ou le shared secret). Le mode est détecté d'après les en-têtes
+	// reçus : Wave-Signature (HMAC) ou Authorization: Bearer (shared secret).
+	WebhookSecret string
+
+	BaseURL    string           // défaut https://api.wave.com
+	HTTPClient *http.Client     // défaut : timeout 15 s
+	Now        func() time.Time // injectable pour les tests
+	// WebhookTolerance : écart d'horloge max accepté sur Wave-Signature (défaut 5 min).
+	WebhookTolerance time.Duration
+}
+    Config configure un client Wave (un client = un wallet Wave Business).
+```
+
+#### A.6 `providers/paydunya`
+
+```text
+package paydunya // import "github.com/noobmaisfier/pay/providers/paydunya"
+
+Package paydunya est l'adapter PayDunya ("Paiement Avec Redirection", PAR) pour
+le package pay. PayDunya n'a pas de SDK Go officiel : HTTP direct, stdlib only.
+Doc : https://developers.paydunya.com/doc/EN/http_json
+
+Particularités PayDunya, gérées ici :
+  - pas de champ "référence" : on la glisse dans custom_data (clé pay_reference)
+    ;
+  - l'IPN (callback) est un POST application/x-www-form-urlencoded sans id
+    d'événement et sans vraie signature (juste le SHA-512 de ta clé maître,
+    valeur statique) : par défaut chaque IPN est donc RE-VÉRIFIÉ via l'endpoint
+    confirm avant d'être cru ;
+  - pas d'API de remboursement ni de recherche par référence dans la doc :
+    ce client n'implémente donc ni pay.Refunder ni pay.ReferenceFinder ;
+  - redistribution (PER) : transferts vers d'autres comptes PayDunya via
+    direct-pay/credit-account, gratuits et immédiats (pay.Payouter). PayDunya ne
+    sait PAS répartir dans le paiement lui-même : on encaisse, puis on reverse.
+
+CONSTANTS
+
+const (
+	Name           = "paydunya"
+	DefaultBaseURL = "https://app.paydunya.com"
+)
+
+TYPES
+
+type Client struct {
+	// Has unexported fields.
+}
+    Client implémente pay.Provider et pay.Payouter (API PER).
+
+func New(cfg Config) (*Client, error)
+
+func (c *Client) CreateCheckout(ctx context.Context, req pay.CheckoutRequest) (*pay.Checkout, error)
+    CreateCheckout crée une facture PayDunya et renvoie l'URL de paiement. Seul
+    XOF (FCFA) est supporté. Metadata est stockée dans custom_data (renvoyée par
+    confirm, jamais affichée au client). RestrictToPhone et IdempotencyKey sont
+    ignorés : PayDunya ne les supporte pas.
+
+func (c *Client) GetPayment(ctx context.Context, id string) (*pay.Payment, error)
+    GetPayment relit une facture par son token (endpoint confirm). C'est aussi
+    l'outil de réconciliation : PayDunya ne documente ni retries d'IPN ni IPN
+    d'expiration.
+
+func (c *Client) GetPayout(context.Context, string) (*pay.Payout, error)
+    GetPayout n'est pas supporté : PayDunya ne documente pas de lecture d'un
+    transfert PER.
+
+func (c *Client) Name() string
+
+func (c *Client) ParseWebhook(body []byte, _ http.Header) (*pay.Event, error)
+    ParseWebhook traite un IPN PayDunya (POST application/x-www-form-urlencoded,
+    clés data[...]). Étapes : 1) vérifie data[hash] = SHA-512(MasterKey) ;
+    2) sauf SkipIPNConfirm, relit la facture via confirm et ne croit QUE cette
+    réponse (un IPN forgé avec un hash fuité ne passe pas) ; 3) normalise.
+
+    L'IPN n'a pas d'identifiant : Event.ID = "<token>:<statut>", ce qui
+    déduplique les rejeux d'un même statut. Si confirm est injoignable, renvoie
+    pay.ErrTemporary. Statuts : completed → payment.succeeded ; cancelled →
+    payment.expired ; failed → payment.failed (tentative, reste pending) ;
+    pending → ignoré.
+
+func (c *Client) Payout(ctx context.Context, req pay.PayoutRequest) (*pay.Payout, error)
+    Payout transfère Amount (XOF) vers un autre compte PayDunya
+    (Recipient.Account = email ou numéro du compte PayDunya du bénéficiaire).
+    Prérequis : activer « Paiement Et Redistribution » dans la configuration de
+    ton application PayDunya. Le transfert est gratuit et immédiat.
+
+    ATTENTION, pas d'idempotence : la doc ne documente aucune clé d'idempotence.
+    Réserve la Reference dans ta base (clé unique) AVANT l'appel et ne rejoue
+    JAMAIS un reversement dont l'issue est inconnue : sur timeout ou erreur 5xx,
+    l'erreur renvoyée est non retryable et enveloppe pay.ErrAmbiguous. Vérifie
+    alors le tableau de bord PayDunya avant toute nouvelle tentative.
+
+type Config struct {
+	MasterKey  string // PAYDUNYA-MASTER-KEY. Obligatoire.
+	PrivateKey string // PAYDUNYA-PRIVATE-KEY. Obligatoire.
+	Token      string // PAYDUNYA-TOKEN. Obligatoire.
+	// StoreName : nom affiché sur la page de paiement (store.name, obligatoire côté PayDunya).
+	StoreName string
+	// Sandbox utilise /sandbox-api (clés de test). Faux = production.
+	Sandbox bool
+	// CallbackURL : URL de ton endpoint IPN (ex. https://api.shop/webhooks/paydunya).
+	// Envoyée dans actions.callback_url de chaque facture. Optionnel si configurée côté PayDunya.
+	CallbackURL string
+	// SkipIPNConfirm désactive la re-vérification de chaque IPN via l'API confirm.
+	// À ne faire que si tu sais pourquoi : le hash d'IPN est statique, donc rejouable
+	// s'il fuite.
+	SkipIPNConfirm bool
+
+	BaseURL    string // défaut https://app.paydunya.com (tests)
+	HTTPClient *http.Client
+	// ConfirmTimeout borne l'appel confirm fait pendant ParseWebhook (défaut 4 s).
+	ConfirmTimeout time.Duration
+}
+    Config configure un client PayDunya (une application = un jeu de clés).
+```
+
+#### A.7 `providers/stripe`
+
+```text
+package stripe // import "github.com/noobmaisfier/pay/providers/stripe"
+
+Package stripe est l'adapter Stripe (Checkout Sessions) pour le package pay.
+Il utilise le SDK officiel stripe-go ; c'est un module Go séparé pour que les
+apps qui n'utilisent pas Stripe ne tirent pas cette dépendance.
+
+CONSTANTS
+
+const Name = "stripe"
+
+TYPES
+
+type Client struct {
+	// Has unexported fields.
+}
+    Client implémente pay.Provider, pay.Refunder, pay.Expirer,
+    pay.NativeSplitter (un vendeur par paiement) et pay.Payouter (transferts
+    Connect).
+
+func New(cfg Config) (*Client, error)
+
+func (c *Client) CanSplit(splits []pay.Split) bool
+    CanSplit : Stripe répartit dans le paiement (destination charge +
+    application fee) pour UN vendeur et, au plus, une commission plateforme.
+    Plusieurs vendeurs → reverse après encaissement avec Payout (transferts).
+    Prérequis : le vendeur est un compte connecté Stripe Connect (acct_...).
+    Vérifie que Connect est disponible dans le pays de tes vendeurs.
+
+func (c *Client) CreateCheckout(ctx context.Context, req pay.CheckoutRequest) (*pay.Checkout, error)
+    CreateCheckout crée une Checkout Session en mode "payment" (paiement
+    unique). Les abonnements Stripe ne sont pas encore exposés par le cœur pay.
+
+func (c *Client) Expire(ctx context.Context, paymentID string) error
+    Expire clôture une session ouverte.
+
+func (c *Client) GetPayment(ctx context.Context, id string) (*pay.Payment, error)
+
+func (c *Client) GetPayout(ctx context.Context, id string) (*pay.Payout, error)
+    GetPayout relit un transfert par son id ("tr_...").
+
+func (c *Client) Name() string
+
+func (c *Client) ParseWebhook(body []byte, h http.Header) (*pay.Event, error)
+    ParseWebhook vérifie la signature Stripe-Signature puis normalise.
+    Gère : checkout.session.completed (si payé), .async_payment_succeeded,
+    .async_payment_failed (tentative, reste pending) et .expired.
+    Gère aussi refund.created/updated (→ refund.succeeded / refund.failed)
+    et charge.dispute.created/closed (→ dispute.opened / won / lost) ;
+    ceux-ci portent Payment.TransactionID = PaymentIntent. Les autres événements
+    renvoient pay.ErrIgnoredEvent.
+
+func (c *Client) Payout(ctx context.Context, req pay.PayoutRequest) (*pay.Payout, error)
+    Payout transfère Amount vers un compte connecté (Recipient.Account =
+    acct_...) depuis ton solde Stripe : c'est le mode "separate charges and
+    transfers", utile pour plusieurs vendeurs par commande. Idempotent :
+    la Reference sert de clé d'idempotence Stripe. Le transfert est immédiat ;
+    Stripe verse ensuite au vendeur selon son calendrier.
+
+func (c *Client) Refund(ctx context.Context, paymentID string, amount *pay.Money) error
+    Refund rembourse le PaymentIntent de la session. amount nil = total.
+
+type Config struct {
+	SecretKey     string // sk_live_... / sk_test_... Obligatoire.
+	WebhookSecret string // whsec_... du endpoint webhook.
+	// Backends permet d'injecter un backend de test (httptest). Nil en prod.
+	Backends *stripe.Backends
+	// WebhookTolerance : fenêtre de validité du timestamp (défaut 5 min).
+	WebhookTolerance time.Duration
+}
+    Config configure un client Stripe (un client = un compte Stripe).
+```
+
+#### A.8 `providers/adyen`
+
+```text
+package adyen // import "github.com/noobmaisfier/pay/providers/adyen"
+
+Package adyen est l'adapter Adyen pour le package pay. Il utilise le SDK Go
+officiel (adyen-go-api-library) ; c'est un module Go séparé pour ne pas imposer
+ce SDK volumineux aux apps qui n'utilisent pas Adyen.
+
+Flux : Pay by Link (POST /paymentLinks) → le client est redirigé vers une page
+de paiement hébergée par Adyen, comme pour Wave/PayDunya/Stripe Checkout.
+
+Particularités Adyen, gérées ici :
+  - le webhook DOIT recevoir la réponse "[accepted]" (WebhookResponder), même
+    pour les événements ignorés, sinon Adyen rejoue puis désactive le webhook ;
+  - une requête webhook peut contenir plusieurs événements (BatchParser) ;
+  - authenticité = HMAC-SHA256 (clé hex) dans additionalData.hmacSignature ;
+  - Payment.ID des événements = PSP reference (pas l'id du lien) : c'est elle
+    qu'il faut pour rembourser. Corrèle toujours via Payment.Reference (=
+    merchantReference = ta Reference).
+
+CONSTANTS
+
+const Name = "adyen"
+    Name est le nom par défaut du provider.
+
+
+TYPES
+
+type Client struct {
+	// Has unexported fields.
+}
+    Client implémente pay.Provider, pay.Refunder, pay.Expirer, pay.BatchParser,
+    pay.WebhookResponder, pay.NativeSplitter (splits Adyen for Platforms),
+    pay.Capturer et pay.Voider (capture manuelle).
+
+func New(cfg Config) (*Client, error)
+
+func (c *Client) CanSplit(splits []pay.Split) bool
+    CanSplit : Adyen répartit dans le paiement entre plusieurs balance accounts
+    (Adyen for Platforms). Seller.Account = balance account id ; la part de
+    la plateforme devient un split "Commission". Nécessite un compte Adyen for
+    Platforms/Balance Platform configuré : valide les types de split et la prise
+    en charge des frais (PaymentFee) sur ton compte, je n'ai pas pu le tester.
+
+func (c *Client) Capture(ctx context.Context, req pay.CaptureRequest) error
+    Capture encaisse un paiement autorisé (capture manuelle). PaymentID
+    est la PSP reference de payment.authorized (Payment.TransactionID).
+    Le montant est OBLIGATOIRE : Adyen n'accepte pas de capture sans montant,
+    et deviner le total ferait capturer le mauvais. Asynchrone : le résultat
+    arrive par webhook CAPTURE (payment.succeeded) ou CAPTURE_FAILED
+    (payment.capture_failed).
+
+    Une capture partielle annule le reste de l'autorisation, sauf si ton compte
+    autorise les captures partielles multiples. Capture d'un montant supérieur
+    à l'autorisé : refusée par Adyen. Passé le délai d'autorisation (EXPIRE),
+    plus de capture.
+
+func (c *Client) CreateCheckout(ctx context.Context, req pay.CheckoutRequest) (*pay.Checkout, error)
+    CreateCheckout crée un lien de paiement Adyen. CancelURL est ignoré (Pay by
+    Link n'a qu'un returnUrl, appelé quel que soit le résultat : lis le statut
+    côté serveur) ; RestrictToPhone aussi.
+
+func (c *Client) Expire(ctx context.Context, paymentID string) error
+    Expire désactive un lien (Checkout.ID) pour empêcher tout paiement
+    ultérieur.
+
+func (c *Client) GetPayment(ctx context.Context, id string) (*pay.Payment, error)
+    GetPayment relit un lien de paiement par son id (Checkout.ID). Le lien
+    ne porte pas la PSP reference : récupère-la via le webhook AUTHORISATION
+    (Payment.TransactionID). Outil de réconciliation : Adyen n'envoie pas de
+    webhook à l'expiration d'un lien.
+
+func (c *Client) Name() string
+
+func (c *Client) ParseWebhook(body []byte, h http.Header) (*pay.Event, error)
+    ParseWebhook satisfait pay.Provider pour les usages hors WebhookHandler.
+    Préfère ParseWebhookBatch : une requête Adyen peut porter plusieurs
+    événements.
+
+func (c *Client) ParseWebhookBatch(body []byte, h http.Header) ([]*pay.Event, error)
+    ParseWebhookBatch vérifie (Basic auth si configuré, puis HMAC de
+    CHAQUE notification, y compris celles qu'on ignore) et normalise une
+    requête webhook Adyen. Événements gérés : AUTHORISATION success=true →
+    payment.succeeded ; AUTHORISATION success=false → payment.failed (tentative
+    : le lien reste payable, statut pending). REFUND / REFUND_FAILED →
+    refund.succeeded / refund.failed. NOTIFICATION_OF_CHARGEBACK et CHARGEBACK
+    → dispute.opened (CHARGEBACK : fonds débités), CHARGEBACK_REVERSED →
+    dispute.won, SECOND_CHARGEBACK → dispute.lost. Refunds et litiges portent
+    Payment.TransactionID = PSP reference du paiement d'origine. Les autres
+    (CAPTURE, REPORT_AVAILABLE...) sont ignorés.
+
+    Event.ID = "<pspReference>:<eventCode>:<success>".
+
+func (c *Client) Refund(ctx context.Context, paymentID string, amount *pay.Money) error
+    Refund rembourse un paiement. ATTENTION : paymentID est la PSP reference
+    du paiement (Payment.TransactionID de l'événement payment.succeeded),
+    pas l'id du lien. amount nil = remboursement total via "refund or cancel"
+    (Adyen choisit entre annulation et remboursement selon l'état de capture).
+    L'opération est asynchrone : Adyen confirme plus tard par un webhook REFUND,
+    ignoré par ParseWebhook (suis tes remboursements dans ton app).
+
+func (c *Client) Void(ctx context.Context, paymentID, reference string) error
+    Void annule une autorisation non capturée et libère les fonds du client.
+    Adyen ne l'autorise que pour un paiement en capture manuelle ou différée.
+    Asynchrone : confirmé par le webhook CANCELLATION (payment.canceled).
+
+func (c *Client) WebhookAck() []byte
+    WebhookAck : corps de réponse imposé par Adyen sur chaque notification.
+
+type Config struct {
+	APIKey          string // clé API de l'API credential. Obligatoire.
+	MerchantAccount string // nom du merchant account. Obligatoire.
+
+	// Live : production. Exige LiveURLPrefix (Customer Area → Developers →
+	// API URLs, ex. "1797a841fbb37ca7-AdyenDemo"). Faux = environnement de test.
+	Live          bool
+	LiveURLPrefix string
+
+	// HMACKey : clé HMAC du webhook, en hexadécimal (Customer Area → Webhooks →
+	// Security). Obligatoire pour ParseWebhook.
+	HMACKey string
+	// WebhookUsername/Password : Basic auth optionnel du webhook (en plus du HMAC).
+	WebhookUsername string
+	WebhookPassword string
+
+	// LinkTTL : durée de validité des liens (défaut Adyen : 24 h, max 70 jours).
+	LinkTTL time.Duration
+
+	// ManualCapture : les liens créés par CE client sont en capture manuelle
+	// (manualCapture=true). Le client paie, les fonds sont seulement RÉSERVÉS :
+	// AUTHORISATION donne payment.authorized, et c'est Capture (puis le webhook
+	// CAPTURE, à activer dans Customer Area → Webhooks) qui donne payment.succeeded.
+	// Pour mélanger capture automatique et manuelle, crée deux clients avec des
+	// Name différents ("adyen" et "adyen-manual") et un endpoint webhook chacun.
+	ManualCapture bool
+	// Name remplace le nom du provider (défaut "adyen"), utile avec deux clients.
+	Name string
+
+	HTTPClient *http.Client // défaut : timeout 15 s
+	// CheckoutEndpoint remplace l'URL de base Checkout (tests). Inclut la version : https://host/checkout/v71.
+	CheckoutEndpoint string
+}
+    Config configure un client Adyen (un client = un merchant account).
+```
+
+### B. API TypeScript (fichiers `.d.ts` générés par `tsc`)
+
+#### B.1 `types`
+
+```ts
+/** Montant en unités minimales de la devise (XOF : francs ; EUR : centimes). Jamais de flottant. */
+export interface Money {
+    amount: number;
+    /** ISO 4217 en majuscules : "XOF", "EUR". */
+    currency: string;
+}
+/**
+ * pending    : le client n'a pas fini de payer.
+ * authorized : fonds réservés, PAS encaissés (capture manuelle) : ne livre rien.
+ * succeeded  : encaissé.
+ * failed | expired | canceled : terminaux, non payé. refunded : remboursé.
+ */
+export type PaymentStatus = "pending" | "authorized" | "succeeded" | "failed" | "expired" | "canceled" | "refunded";
+/** Réponse de POST /checkouts : redirige le client vers `url`. */
+export interface Checkout {
+    provider: string;
+    /** Identifiant de session chez le provider : sert à suivre le paiement. */
+    id: string;
+    url: string;
+    /** ISO 8601, absent si le provider ne le donne pas. */
+    expiresAt?: string;
+}
+/** Réponse de GET /payments/{provider}/{id}. Les champs vides sont absents. */
+export interface Payment {
+    provider: string;
+    id: string;
+    reference?: string;
+    amount?: Money;
+    status: PaymentStatus;
+    failureCode?: string;
+    failureMessage?: string;
+    transactionId?: string;
+    createdAt?: string;
+    paidAt?: string;
+}
+/** Corps des réponses d'erreur du backend. */
+export interface ApiErrorBody {
+    error: {
+        code: string;
+        message: string;
+    };
+}
+/** `pending` et `authorized` peuvent encore changer ; tout autre statut est terminal (hors remboursement). */
+export declare function isFinal(status: PaymentStatus): boolean;
+/**
+ * Le client a terminé de son côté : tout sauf `pending`. C'est l'arrêt par défaut de
+ * waitForPayment, car un paiement `authorized` peut attendre une capture pendant des
+ * jours : le suivre jusqu'à `isFinal` ferait tourner le polling jusqu'au délai.
+ */
+export declare function isSettled(status: PaymentStatus): boolean;
+```
+
+#### B.2 `errors`
+
+```ts
+import type { Payment } from "./types.js";
+/**
+ * Erreur normalisée. `code` est stable (à tester dans ton UI) ; `message` est
+ * destiné au développeur, pas à l'utilisateur final.
+ *
+ * Codes du backend : invalid_json, body_too_large, unsupported, not_found,
+ * provider_unavailable, provider_error, internal, ainsi que tes propres codes.
+ * Codes générés ici : network_error, invalid_response, timeout, http_<statut>.
+ */
+export declare class PayError extends Error {
+    readonly status: number;
+    readonly code: string;
+    /** Vrai si réessayer a du sens (réseau, 429, 503). */
+    readonly retryable: boolean;
+    constructor(status: number, code: string, message: string);
+}
+/** `waitForPayment` a dépassé son délai ; le paiement peut encore aboutir. */
+export declare class PayTimeoutError extends PayError {
+    /** Dernier état connu, s'il y en a eu un. */
+    readonly lastPayment?: Payment;
+    constructor(lastPayment?: Payment);
+}
+```
+
+#### B.3 `client`
+
+```ts
+import { type Checkout, type Payment } from "./types.js";
+export interface PayClientOptions {
+    /** URL de base de tes routes, ex. "/api/pay" ou "https://api.shop.sn/pay" (sans slash final). */
+    baseUrl: string;
+    /** fetch à utiliser (défaut : globalThis.fetch). Utile pour les tests et le SSR. */
+    fetch?: typeof fetch;
+    /**
+     * En-têtes ajoutés à chaque requête (ex. Authorization). Peut être une fonction,
+     * éventuellement asynchrone, appelée à chaque requête (jeton rafraîchi).
+     */
+    headers?: HeadersInit | (() => HeadersInit | Promise<HeadersInit>);
+    /** "include" pour envoyer les cookies de session à une autre origine. */
+    credentials?: RequestCredentials;
+    /** Délai par requête en ms (défaut 15000). */
+    timeoutMs?: number;
+}
+export interface RequestOptions {
+    signal?: AbortSignal;
+    /** Envoyé en en-tête Idempotency-Key (à toi de le lire côté Go si tu veux dédupliquer). */
+    idempotencyKey?: string;
+}
+export interface WaitOptions {
+    /** Pause initiale entre deux lectures (défaut 2000 ms) ; elle croît de 1,5× jusqu'à maxIntervalMs. */
+    intervalMs?: number;
+    maxIntervalMs?: number;
+    /** Durée totale max (défaut 5 min). Dépassée : PayTimeoutError (le paiement peut encore aboutir). */
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    /**
+     * Condition d'arrêt. Défaut : statut différent de "pending" (donc aussi "authorized" : le client
+     * a payé, la capture se fera plus tard). Passe `(p) => isFinal(p.status)` pour attendre l'encaissement.
+     */
+    until?: (p: Payment) => boolean;
+    onUpdate?: (p: Payment) => void;
+    /** Injectables pour les tests. */
+    sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+    now?: () => number;
+}
+export interface PayClient {
+    /**
+     * Demande un checkout. `body` est une INTENTION opaque (ex. {orderId}) : le
+     * backend décide du montant. N'envoie jamais un prix de confiance.
+     */
+    createCheckout(body?: object, opts?: RequestOptions): Promise<Checkout>;
+    getPayment(provider: string, id: string, opts?: RequestOptions): Promise<Payment>;
+    /** Relit le paiement jusqu'à un état terminal. Tolère jusqu'à 5 erreurs réseau/503 consécutives. */
+    waitForPayment(provider: string, id: string, opts?: WaitOptions): Promise<Payment>;
+    /** Redirige le navigateur vers la page de paiement. Refuse tout ce qui n'est pas https. */
+    redirectToCheckout(target: Checkout | string, navigate?: (url: string) => void): void;
+}
+export declare function createPayClient(options: PayClientOptions): PayClient;
+```
+
+#### B.4 `guards`
+
+```ts
+import type { Checkout, Payment } from "./types.js";
+/** Valide la réponse de POST /checkouts. */
+export declare function parseCheckout(x: unknown): Checkout;
+/** Valide la réponse de GET /payments/{provider}/{id}. */
+export declare function parsePayment(x: unknown): Payment;
+```
+
+#### B.5 `money`
+
+```ts
+import type { Money } from "./types.js";
+/** Nombre de décimales de la devise : 0 pour XOF, 2 pour EUR, 3 pour TND (comme le backend Go). */
+export declare function exponent(currency: string): 0 | 2 | 3;
+/** Convertit en unité principale pour l'AFFICHAGE uniquement (5000 XOF → 5000 ; 1050 EUR → 10.5). */
+export declare function toMajor(m: Money): number;
+/** Formate pour l'utilisateur : formatMoney({amount: 1050, currency: "EUR"}, "fr-FR"). */
+export declare function formatMoney(m: Money, locale?: string): string;
+```
+
+#### B.6 `react`
+
+```ts
+import type { PayClient, RequestOptions, WaitOptions } from "./client.js";
+import type { Checkout, Payment } from "./types.js";
+export interface UsePaymentOptions extends Omit<WaitOptions, "signal" | "onUpdate"> {
+    /** false : ne rien lire (ex. tant que l'utilisateur n'est pas revenu de la page de paiement). */
+    enabled?: boolean;
+}
+export interface UsePaymentResult {
+    payment: Payment | undefined;
+    error: Error | undefined;
+    /** Vrai tant que le paiement est `pending` et que la lecture continue. */
+    loading: boolean;
+}
+/**
+ * Suit un paiement jusqu'à un état terminal (polling avec backoff) et se
+ * désabonne au démontage. Sans `provider` ou `id`, ne fait rien.
+ */
+export declare function usePayment(client: PayClient, provider?: string, id?: string, options?: UsePaymentOptions): UsePaymentResult;
+export interface UseCheckoutResult {
+    checkout: Checkout | undefined;
+    error: Error | undefined;
+    loading: boolean;
+    /** Crée le checkout. Renvoie undefined en cas d'erreur (lis `error`). */
+    start: (body?: object, opts?: RequestOptions) => Promise<Checkout | undefined>;
+    /** Crée le checkout puis redirige le navigateur vers la page de paiement. */
+    startAndRedirect: (body?: object, opts?: RequestOptions) => Promise<void>;
+}
+/** Crée un checkout depuis un composant ; n'écrit jamais d'état après le démontage. */
+export declare function useCheckout(client: PayClient): UseCheckoutResult;
+```
+
+#### B.7 `index` (exports publics)
+
+```ts
+export { createPayClient } from "./client.js";
+export type { PayClient, PayClientOptions, RequestOptions, WaitOptions } from "./client.js";
+export { PayError, PayTimeoutError } from "./errors.js";
+export { parseCheckout, parsePayment } from "./guards.js";
+export { exponent, formatMoney, toMajor } from "./money.js";
+export { isFinal, isSettled } from "./types.js";
+export type { ApiErrorBody, Checkout, Money, Payment, PaymentStatus } from "./types.js";
+```
+
+### C. Contrat JSON partagé (fixtures vérifiées par les tests Go et TypeScript)
+
+`POST /checkouts` → 201 :
+
+```json
+{
+  "provider": "wave",
+  "id": "cos-18qq25rgr100a",
+  "url": "https://pay.wave.com/c/cos-18qq25rgr100a",
+  "expiresAt": "2026-12-09T10:13:04Z"
+}
+```
+
+`GET /payments/{provider}/{id}` → 200, paiement encaissé :
+
+```json
+{
+  "provider": "wave",
+  "id": "cos-18qq25rgr100a",
+  "reference": "order-42",
+  "amount": { "amount": 5000, "currency": "XOF" },
+  "status": "succeeded",
+  "transactionId": "TCN4Y4ZC3FM",
+  "createdAt": "2026-12-08T10:13:04Z",
+  "paidAt": "2026-12-08T10:15:32Z"
+}
+```
+
+… paiement en attente (les champs vides sont **absents**) :
+
+```json
+{
+  "provider": "adyen",
+  "id": "PL3F8A1B2C",
+  "reference": "order-43",
+  "amount": { "amount": 1000, "currency": "EUR" },
+  "status": "pending"
+}
+```
+
+… capture manuelle, fonds réservés :
+
+```json
+{
+  "provider": "adyen-manual",
+  "id": "8535",
+  "reference": "order-44",
+  "amount": { "amount": 5000, "currency": "EUR" },
+  "status": "authorized",
+  "transactionId": "8535"
+}
+```
+
+Erreur (toute réponse non 2xx) :
+
+```json
+{
+  "error": {
+    "code": "unsupported",
+    "message": "no payment method available for this request"
+  }
+}
+```
+
+### D. Exemples exécutables complets
+
+Paiement simple (stdlib, stockage en mémoire) :
+
+```go
+// Exemple d'intégration minimal (stdlib uniquement, stockage en mémoire).
+// En vrai, remplace `store` par tes requêtes qlx dans ton service (voir migrations/001_payments.sql).
+//
+//	WAVE_API_KEY=... WAVE_WEBHOOK_SECRET=... BASE_URL=https://shop.example go run ./examples/shop
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+	"net/http"
+	"os"
+	"sync"
+
+	"github.com/noobmaisfier/pay"
+	"github.com/noobmaisfier/pay/providers/wave"
+)
+
+type order struct {
+	Status     pay.Status `json:"status"`
+	Provider   string     `json:"provider"`
+	PaymentID  string     `json:"payment_id"`
+	CheckoutID string     `json:"-"`
+}
+
+type store struct {
+	mu     sync.Mutex
+	orders map[string]*order // clé = Reference
+	seen   map[string]bool   // "provider:eventID" (en prod : PRIMARY KEY de payment_events)
+}
+
+func (s *store) apply(_ context.Context, e *pay.Event) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	key := e.Provider + ":" + e.ID
+	if s.seen[key] {
+		return nil // doublon : on répond 200 sans retraiter
+	}
+	s.seen[key] = true
+
+	// Wave n'envoie pas toujours la référence (payment.failed) : en prod, retrouve
+	// la commande via (provider, provider_payment_id) plutôt que via Reference.
+	o := s.orders[e.Payment.Reference]
+	if o == nil {
+		return nil
+	}
+	if o.Status.CanTransitionTo(e.Payment.Status) {
+		o.Status = e.Payment.Status
+	}
+	return nil
+}
+
+func main() {
+	waveClient, err := wave.New(wave.Config{
+		APIKey:        os.Getenv("WAVE_API_KEY"),
+		SigningSecret: os.Getenv("WAVE_SIGNING_SECRET"), // optionnel
+		WebhookSecret: os.Getenv("WAVE_WEBHOOK_SECRET"),
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	router := pay.NewRouter(waveClient).Default("wave") // ajoute stripe ici pour les cartes
+	base := os.Getenv("BASE_URL")
+
+	st := &store{orders: map[string]*order{}, seen: map[string]bool{}}
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("POST /orders/{ref}/pay", func(w http.ResponseWriter, r *http.Request) {
+		ref := r.PathValue("ref")
+		co, err := router.CreateCheckout(r.Context(), pay.CheckoutRequest{
+			Reference:  ref,
+			Amount:     pay.XOF(5000),
+			SuccessURL: base + "/orders/" + ref + "?paid=1",
+			CancelURL:  base + "/orders/" + ref + "?error=1",
+		})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		st.mu.Lock()
+		st.orders[ref] = &order{Status: pay.StatusPending, Provider: co.Provider, PaymentID: co.ID}
+		st.mu.Unlock()
+		http.Redirect(w, r, co.URL, http.StatusSeeOther) // dans le navigateur, jamais en webview
+	})
+
+	mux.HandleFunc("GET /orders/{ref}", func(w http.ResponseWriter, r *http.Request) {
+		st.mu.Lock()
+		o := st.orders[r.PathValue("ref")]
+		st.mu.Unlock()
+		if o == nil {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(o) // la redirection success_url ne prouve PAS le paiement : seul le webhook compte
+	})
+
+	mux.Handle("POST /webhooks/{provider}", &pay.WebhookHandler{
+		Resolve: func(r *http.Request) (pay.Provider, error) { return router.Provider(r.PathValue("provider")) },
+		OnEvent: st.apply,
+	})
+
+	log.Fatal(http.ListenAndServe(":8080", mux))
+}
+```
+
+Marketplace (encaissement Wave, reversements après encaissement, grand livre, remboursements, litiges) :
+
+```go
+// Exemple marketplace (stdlib uniquement, stockage en mémoire) : encaisse via Wave,
+// reverse les vendeurs APRÈS encaissement, tient le grand livre, gère remboursements et
+// litiges. En vrai, remplace `app` par tes requêtes qlx (voir migrations/002_*.sql).
+//
+//	WAVE_API_KEY=... WAVE_WEBHOOK_SECRET=... BASE_URL=https://shop.example go run ./examples/marketplace
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+	"net/http"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/noobmaisfier/pay"
+	"github.com/noobmaisfier/pay/marketplace"
+	"github.com/noobmaisfier/pay/payhttp"
+	"github.com/noobmaisfier/pay/providers/wave"
+)
+
+type app struct {
+	mu      sync.Mutex
+	router  *pay.Router
+	sellers map[string]marketplace.Seller
+	orders  map[string]marketplace.Order // commandes connues du serveur : le client n'envoie jamais de prix
+	plans   map[string]*marketplace.Plan // plan de règlement par commande
+	shares  map[string][]marketplace.Share
+	ledger  map[string]marketplace.Entry // clé = Entry.Key (UNIQUE en base)
+	claimed map[string]bool              // = table payouts (clé primaire reference)
+	seen    map[string]bool              // = table payment_events (provider, event_id)
+}
+
+func (a *app) record(es []marketplace.Entry) {
+	for _, e := range es {
+		if _, dup := a.ledger[e.Key]; !dup { // INSERT ... ON CONFLICT DO NOTHING
+			a.ledger[e.Key] = e
+		}
+	}
+}
+
+// claim réserve la Reference d'un reversement AVANT de payer (idempotence).
+func (a *app) claim(_ context.Context, ref string) (bool, error) {
+	if a.claimed[ref] {
+		return false, nil
+	}
+	a.claimed[ref] = true
+	return true, nil
+}
+
+// onEvent : appelé par WebhookHandler, une fois par événement vérifié.
+func (a *app) onEvent(ctx context.Context, e *pay.Event) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if k := e.Provider + ":" + e.ID; a.seen[k] {
+		return nil
+	} else {
+		a.seen[k] = true
+	}
+	orderRef := e.Payment.Reference
+	now := time.Now()
+
+	switch e.Type {
+	case pay.EventPaymentSucceeded:
+		plan, ok := a.plans[orderRef]
+		if !ok {
+			return nil
+		}
+		a.record(marketplace.SaleEntries(orderRef, plan.Shares, now))
+		if plan.Mode == marketplace.ModeAfterCharge {
+			provs := map[string]pay.Provider{}
+			for _, tr := range plan.Transfers {
+				p, _ := a.router.Provider(tr.Provider)
+				provs[tr.Provider] = p
+			}
+			for _, r := range marketplace.Execute(ctx, plan, provs, a.claim) {
+				switch {
+				case r.Skipped:
+				case r.Err != nil: // pay.ErrAmbiguous : ne pas rejouer, vérifier chez le provider
+					log.Printf("payout %s failed: %v", r.Transfer.Request.Reference, r.Err)
+				case r.Payout.Status == pay.PayoutFailed:
+					log.Printf("payout %s refused: %s", r.Transfer.Request.Reference, r.Payout.FailureCode)
+				default:
+					// débite le vendeur dès que le reversement existe (succeeded OU processing) pour
+					// ne pas le payer deux fois. Wave n'a pas de webhook de reversement : un "processing"
+					// se règle plus tard avec marketplace.ReconcilePayouts (cron).
+					a.record([]marketplace.Entry{marketplace.PayoutEntry(r.Transfer.Request.Reference, r.Transfer.SellerID, r.Payout.Amount, now)})
+				}
+			}
+		}
+	case pay.EventRefundSucceeded:
+		// retrouve la commande via Payment.TransactionID dans ta table payments
+		if es, err := marketplace.RefundEntries(orderRef, e.Refund.ID, a.shares[orderRef], e.Refund.Amount, marketplace.FeeRefundedProportionally, now); err == nil {
+			a.record(es)
+		}
+	case pay.EventDisputeOpened:
+		if e.Dispute.FundsWithdrawn {
+			if es, err := marketplace.DisputeEntries(orderRef, e.Dispute.ID, a.shares[orderRef], e.Dispute.Amount, pay.Money{}, now); err == nil {
+				a.record(es)
+			}
+		}
+	case pay.EventDisputeWon:
+		if es, err := marketplace.DisputeWonEntries(orderRef, e.Dispute.ID, a.shares[orderRef], e.Dispute.Amount, pay.Money{}, now); err == nil {
+			a.record(es)
+		}
+	}
+	return nil
+}
+
+func main() {
+	waveClient, err := wave.New(wave.Config{
+		APIKey:        os.Getenv("WAVE_API_KEY"),
+		WebhookSecret: os.Getenv("WAVE_WEBHOOK_SECRET"),
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	a := &app{
+		router: pay.NewRouter(waveClient).Default("wave"),
+		sellers: map[string]marketplace.Seller{
+			"s1": {ID: "s1", Rule: marketplace.Rule{Rate: 1000}, Accounts: map[string]string{"wave": "+221770000001"}},
+			"s2": {ID: "s2", Rule: marketplace.Rule{Rate: 800, Fixed: 100}, Accounts: map[string]string{"wave": "+221770000002"}},
+		},
+		orders: map[string]marketplace.Order{"42": {Reference: "order-42", Lines: []marketplace.Line{
+			{SellerID: "s1", Amount: pay.XOF(8000)}, {SellerID: "s2", Amount: pay.XOF(4000)},
+		}}},
+		plans: map[string]*marketplace.Plan{}, shares: map[string][]marketplace.Share{},
+		ledger: map[string]marketplace.Entry{}, claimed: map[string]bool{}, seen: map[string]bool{},
+	}
+	base := os.Getenv("BASE_URL")
+	mux := http.NewServeMux()
+
+	// Le navigateur envoie {"orderId":"42"} ; le montant et les parts viennent d'ici.
+	mux.Handle("POST /api/pay/checkouts", payhttp.CheckoutHandler(a.router,
+		func(_ context.Context, r *http.Request, body json.RawMessage) (pay.CheckoutRequest, error) {
+			if r.Header.Get("X-User") == "" { // remplace par ta vraie authentification
+				return pay.CheckoutRequest{}, &payhttp.Error{Status: 401, Code: "unauthenticated", Message: "sign in first"}
+			}
+			var in struct {
+				OrderID string `json:"orderId"`
+			}
+			_ = json.Unmarshal(body, &in)
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			order, ok := a.orders[in.OrderID]
+			if !ok {
+				return pay.CheckoutRequest{}, &payhttp.Error{Status: 404, Code: "order_not_found", Message: "unknown order"}
+			}
+			plan, err := marketplace.Prepare(order, a.sellers, waveClient, marketplace.Options{Description: "Commande " + order.Reference})
+			if err != nil {
+				return pay.CheckoutRequest{}, err
+			}
+			a.plans[order.Reference], a.shares[order.Reference] = plan, plan.Shares
+			return pay.CheckoutRequest{
+				Reference: order.Reference, Amount: plan.Total,
+				SuccessURL: base + "/orders/" + in.OrderID + "?paid=1", CancelURL: base + "/orders/" + in.OrderID,
+				Splits: plan.Splits, // vide ici : Wave reverse après encaissement
+			}, nil
+		}))
+
+	mux.Handle("POST /webhooks/{provider}", &pay.WebhookHandler{
+		Resolve: func(r *http.Request) (pay.Provider, error) { return a.router.Provider(r.PathValue("provider")) },
+		OnEvent: a.onEvent,
+	})
+	log.Fatal(http.ListenAndServe(":8080", mux))
+}
+```
+
+## 16. Glossaire
+
+- **Checkout** : page de paiement hébergée par le provider ; on y redirige le client.
+- **Reference** : ton identifiant (commande, facture, `sub_...`), qui revient dans `Payment.Reference`.
+- **TransactionID** : identifiant de transaction côté provider qui relie remboursements et litiges au paiement d'origine (PSP reference Adyen, PaymentIntent Stripe).
+- **PSP reference** : identifiant Adyen d'un paiement ou d'une modification.
+- **Autorisation / capture** : en capture manuelle, l'autorisation réserve les fonds du client ; la capture les encaisse. Une capture partielle peut annuler le reste.
+- **Split natif** : répartition du paiement entre vendeurs et plateforme faite par le provider pendant l'encaissement (Stripe Connect, Adyen for Platforms).
+- **Reversement après encaissement** : la plateforme encaisse tout puis paie les vendeurs (Wave Payout, PayDunya PER, transferts Stripe).
+- **PER** : « Paiement Et Redistribution » de PayDunya, transferts gratuits vers d'autres comptes PayDunya.
+- **IPN** : notification de paiement de PayDunya (webhook sans signature réelle).
+- **Claim** : réservation d'une référence de reversement en base avant de payer ; barrière contre le double paiement.
+- **Grand livre** : suite d'écritures signées (`Entry`) à clés déterministes ; les soldes sont des sommes.
+- **Phase / Epoch** : segment du calendrier d'un abonnement ; change à la réactivation et à chaque changement de plan qui redémarre le calendrier.
+- **Carry** : couverture reportée d'une phase à la suivante pour qu'un changement programmé ne coupe pas l'accès.
+- **Crédit** : solde déduit des prochaines factures (temps non utilisé d'un ancien plan).
+- **Relance (dunning)** : rappel envoyé après une échéance impayée.
+- **Verdict** : conclusion de `ReconcilePayouts` sur un reversement.
+- **Idempotence** : rejouer une opération n'a pas d'effet supplémentaire.

@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "unsupported",
+    "message": "no payment method available for this request"
+  }
+}

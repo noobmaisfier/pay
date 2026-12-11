@@ -1,0 +1,7 @@
+{
+  "provider": "adyen",
+  "id": "PL3F8A1B2C",
+  "reference": "order-43",
+  "amount": { "amount": 1000, "currency": "EUR" },
+  "status": "pending"
+}
