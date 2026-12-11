@@ -398,3 +398,53 @@ func TestAvailable_HoldAndScheduledPayout(t *testing.T) {
 		t.Fatal("below minimum must not pay out")
 	}
 }
+
+// Avec des UUID v7 pour les commandes et les vendeurs, les références de reversement (et les clés du grand livre)
+// restent uniques entre tenants et sous les limites des providers.
+func TestPrepare_UUIDv7Identifiers(t *testing.T) {
+	const s1, s2 = "0193f5c8-7b2a-7c3e-9d4f-1a2b3c4d5e6f", "0193f5c8-7b2b-7a10-8c21-3b4c5d6e7f80"
+	const orderA, orderB = "0193f5c9-0001-7000-8000-00000000000a", "0193f5c9-0002-7000-8000-00000000000b"
+	sellers := map[string]mp.Seller{
+		s1: {ID: s1, Rule: mp.Rule{Rate: 1000}, Accounts: map[string]string{"wave": "+221770000001"}},
+		s2: {ID: s2, Rule: mp.Rule{Rate: 1000}, Accounts: map[string]string{"wave": "+221770000002"}},
+	}
+	var calls []pay.PayoutRequest
+	wave := payoutProv{base{"wave"}, &calls, nil}
+	mk := func(ref string) mp.Order {
+		return mp.Order{Reference: ref, Lines: []mp.Line{{SellerID: s1, Amount: pay.XOF(8000)}, {SellerID: s2, Amount: pay.XOF(2000)}}}
+	}
+	a, err := mp.Prepare(mk(orderA), sellers, wave, mp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := mp.Prepare(mk(orderB), sellers, wave, mp.Options{})
+
+	seen := map[string]bool{}
+	for _, tr := range append(append([]mp.Transfer{}, a.Transfers...), b.Transfers...) {
+		ref := tr.Request.Reference
+		if seen[ref] {
+			t.Fatalf("duplicate payout reference %q", ref)
+		}
+		seen[ref] = true
+		if len(ref) != len("po:")+36+1+36 || len("pay-payout-"+ref) > 255 { // limite d'idempotence Stripe : 255
+			t.Fatalf("payout reference %q (%d chars)", ref, len(ref))
+		}
+	}
+	if len(seen) != 4 {
+		t.Fatalf("2 orders × 2 sellers = 4 distinct payouts, got %d", len(seen))
+	}
+	// les clés du grand livre suivent la même logique
+	k := map[string]bool{}
+	for _, o := range []*mp.Plan{a, b} {
+		ref := orderA
+		if o == b {
+			ref = orderB
+		}
+		for _, e := range mp.SaleEntries(ref, o.Shares, time.Now()) {
+			if k[e.Key] {
+				t.Fatalf("duplicate ledger key %q", e.Key)
+			}
+			k[e.Key] = true
+		}
+	}
+}

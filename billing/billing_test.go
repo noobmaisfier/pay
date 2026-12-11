@@ -352,3 +352,36 @@ func TestPlanValidation(t *testing.T) {
 		}
 	}
 }
+
+// Des UUID v7 (36 caractères, avec tirets) servent d'identifiants : ils entrent dans les références de facture,
+// qui doivent rester décodables et sous la plus petite limite des providers (clé d'idempotence Adyen : 64 caractères).
+func TestReference_WithUUIDv7IDs(t *testing.T) {
+	const subID = "0193f5c8-7b2a-7c3e-9d4f-1a2b3c4d5e6f"
+	const customerID = "0193f5c8-9a10-7d21-8e3f-2b3c4d5e6f70"
+
+	ref := billing.Reference(subID, 99, 9999) // pire cas réaliste : 99 phases, 9999 périodes
+	id, epoch, period, ok := billing.ParseReference(ref)
+	if !ok || id != subID || epoch != 99 || period != 9999 {
+		t.Fatalf("round trip: %q → %q %d %d %v", ref, id, epoch, period, ok)
+	}
+	if len(ref) > 64 {
+		t.Fatalf("reference %q is %d chars: it would exceed Adyen's 64-char idempotency key", ref, len(ref))
+	}
+
+	// cycle complet avec ces identifiants : facture, paiement, renouvellement
+	s, err := billing.New(subID, customerID, monthly(), d(2026, 1, 1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, as := s.Evaluate(d(2026, 1, 1, 0), billing.DefaultPolicy())
+	if len(as) != 1 || as[0].Invoice.Reference != "sub_"+subID+"_0_0" {
+		t.Fatalf("%+v", as)
+	}
+	s, applied, err := s.ApplyPayment(as[0].Invoice.Reference, as[0].Invoice.Amount)
+	if err != nil || !applied {
+		t.Fatalf("%v %v", err, applied)
+	}
+	if _, _, err := s.ApplyPayment("sub_0193f5c8-0000-7000-8000-000000000000_0_1", pay.XOF(15000)); !errors.Is(err, billing.ErrWrongSubscription) {
+		t.Fatalf("another subscription's UUID must be rejected: %v", err)
+	}
+}

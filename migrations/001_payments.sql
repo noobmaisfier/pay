@@ -1,10 +1,12 @@
 -- À copier dans les migrations de ton app (qlx : migrations/*.sql, puis `qlx gen`).
 -- La lib pay ne touche jamais à ta base : c'est ton service qui écrit ces tables
 -- depuis WebhookHandler.OnEvent et depuis tes handlers de checkout.
--- Adapte les types d'id et le nom de la colonne tenant (shop_id, org_id...) à tes conventions.
+-- Prérequis : 000_uuidv7.sql (uuidv7() natif en PostgreSQL 18+, sinon la fonction de repli).
+-- Les identifiants sont des UUID v7 : adapte le type si les tiens sont autres, et le nom de la
+-- colonne propriétaire (tenant_id, shop_id, org_id...) à tes conventions.
 
 CREATE TABLE payments (
-    id                  uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    id                  uuid PRIMARY KEY DEFAULT uuidv7(),
     tenant_id           uuid,                          -- marchand / organisation (multi-tenant)
     provider            text        NOT NULL,          -- 'wave', 'stripe'...
     provider_payment_id text        NOT NULL,          -- Checkout.ID (cos-..., cs_...)

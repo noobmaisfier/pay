@@ -4,7 +4,7 @@
 
 <!-- Fichier généré par tools/gen_llms_full.py à partir du code (signatures, extraits compilés, SQL, contrat JSON). Ne pas éditer à la main : édite tools/llms_template.md puis relance le script. -->
 
-Module Go : `github.com/noobmaisfier/pay` (Go ≥ 1.27.5). Paquet npm : `@noobmaisfier/pay-client`. Version : 0.1.0.
+Module Go : `github.com/noobmaisfier/pay` (Go ≥ 1.27.5). Paquet npm : `@noobmaisfier/pay-client`. Version : 0.1.1.
 Statut : **aucun adapter n'a été exécuté contre l'API réelle de son provider.** Les tests s'appuient sur les docs des providers, leurs SDK officiels et des serveurs HTTP factices. Les points non vérifiés sont listés en section « Limites ».
 
 ## Table des matières
@@ -44,6 +44,7 @@ Ces règles évitent les erreurs qui coûtent de l'argent. Un assistant qui gén
 9. **Persiste l'état d'un abonnement et ses actions dans la même transaction**, puis envoie les liens (outbox). `Evaluate` est idempotent.
 10. **Un paiement reçu ne se perd jamais** : `billing.ErrExpired` et `billing.ErrNoPendingChange` signalent de l'argent encaissé que tu dois rembourser ou appliquer.
 11. **Rends l'`authorize` obligatoire** sur `payhttp.PaymentHandler` (le constructeur panique sans lui).
+12. **Utilise des identifiants globalement uniques, de préférence des UUID v7**, pour les commandes, vendeurs, clients et abonnements. Les clés d'idempotence les contiennent (`sale:<commande>:<vendeur>`, `po:<commande>:<vendeur>`, `sub_<id>_<epoch>_<n>`) : des numéros par tenant (`1001`) entreraient en collision entre tenants, et `ON CONFLICT DO NOTHING` cacherait la perte (une vente ou un reversement ignoré en silence).
 
 **Jamais**
 1. Ne fais pas confiance à un montant, une devise ou un vendeur venant du client.
@@ -88,7 +89,7 @@ Décimales : zéro pour XOF, XAF, XPF, KMF, DJF, GNF, BIF, RWF, UGX, JPY, KRW, V
 
 ### 4.2 Reference, Checkout, Payment
 
-- `CheckoutRequest.Reference` : **ton** identifiant (commande, facture, `sub_...`). Obligatoire, ≤ 255 caractères. Elle revient dans `Event.Payment.Reference` (selon les provider, voir 4.7).
+- `CheckoutRequest.Reference` : **ton** identifiant (commande, facture, `sub_...`). Obligatoire, ≤ 255 caractères, **unique entre tenants** (UUID v7 recommandé). Elle revient dans `Event.Payment.Reference` (selon les provider, voir 4.7).
 - `CheckoutRequest` : `Reference`, `Amount`, `Description`, `SuccessURL`, `CancelURL` (obligatoires), `CustomerEmail`, `RestrictToPhone` (E.164, Wave), `Metadata`, `IdempotencyKey`, `Splits`.
 - `Checkout{Provider, ID, URL, ExpiresAt}` : redirige le client vers `URL`. `ID` sert à `GetPayment` / `Expire`.
 - `Payment{Provider, ID, Reference, Amount, Status, FailureCode, FailureMessage, TransactionID, CreatedAt, PaidAt}`. Les champs inconnus sont vides/zéro.
@@ -623,13 +624,23 @@ Upgrade (immédiat, prorata) : facture du reste à payer, plan inchangé jusqu'a
 
 ## 11. Schéma SQL
 
-Deux migrations à copier dans tes migrations qlx (adapte les types d'id et le nom de la colonne tenant). Aucune n'est exécutée par la lib.
+Trois migrations à copier dans tes migrations qlx (adapte le nom de la colonne propriétaire : `tenant_id`, `org_id`, `shop_id`…). Aucune n'est exécutée par la lib.
 
-### 11.1 `migrations/001_payments.sql`
+**Identifiants : UUID v7.** Ils sont triés par date de création (48 bits de millisecondes + aléa) : les insertions tombent en fin d'index au lieu de se disperser (moins de fragmentation), et `ORDER BY id` suit l'ordre de création. Ils sont aussi uniques entre tenants, ce dont dépendent les clés d'idempotence (règle 12, section 2). Contrepartie : l'id révèle la date de création à la milliseconde (ce n'est pas un secret, et `payhttp` exige de toute façon un `authorize`) et il a moins d'aléa qu'un UUID v4 (74 bits au lieu de 122).
+- **PostgreSQL 18+** : `uuidv7()` est natif, `000_uuidv7.sql` ne fait rien.
+- **PostgreSQL ≤ 17** : `000_uuidv7.sql` crée une fonction `uuidv7()` équivalente (trié à la milliseconde, ordre non garanti au sein d'une même milliseconde).
+- **Côté Go**, génère les ids dont tu as besoin AVANT l'insertion (l'id d'un abonnement entre dans les références de facture) avec `uuid.NewV7` (stdlib depuis Go 1.27, ou `github.com/google/uuid` ≥ 1.6). qlx valide le format `uuid7`.
+- Si tes ids ne sont pas des UUID, remplace le type `uuid` des colonnes d'identifiant, mais garde l'unicité entre tenants.
+
+### 11.1 `migrations/000_uuidv7.sql`
+
+{{file:migrations/000_uuidv7.sql|sql}}
+
+### 11.2 `migrations/001_payments.sql`
 
 {{file:migrations/001_payments.sql|sql}}
 
-### 11.2 `migrations/002_marketplace_billing.sql`
+### 11.3 `migrations/002_marketplace_billing.sql`
 
 {{file:migrations/002_marketplace_billing.sql|sql}}
 
@@ -667,6 +678,7 @@ Deux migrations à copier dans tes migrations qlx (adapte les types d'id et le n
 | `Capture` Adyen refusé | montant supérieur à l'autorisé, autorisation expirée, ou `PaymentID` = id du lien au lieu de la PSP reference | utilise `Payment.TransactionID` de `payment.authorized` |
 | `refund.succeeded` sans commande retrouvée | `TransactionID` non stocké à `payment.succeeded` | stocke-le (Adyen : PSP reference ; Stripe : PaymentIntent) |
 | Événements en double en base | pas de contrainte `UNIQUE (provider, event_id)` | ajoute-la |
+| Une vente ou un reversement manque pour un tenant alors que le paiement existe | collision de clés entre tenants (ids non globaux, ex. commande `1001` chez deux tenants), masquée par `ON CONFLICT DO NOTHING` | identifiants UUID v7, ou préfixe les références par le tenant |
 | Wave : « success URL must use https » | URL de retour non https | utilise https |
 | TypeScript `invalid_response` | le backend a renvoyé autre chose que le contrat (page HTML d'un proxy, statut inconnu) | vérifie la route et le contrat (annexe C) |
 | `waitForPayment` rend `authorized` alors que tu attendais `succeeded` | l'arrêt par défaut est « le client a fini » | passe `until: (p) => isFinal(p.status)` |
@@ -682,6 +694,8 @@ Deux migrations à copier dans tes migrations qlx (adapte les types d'id et le n
 - **Stripe Connect** : disponibilité à vérifier dans le pays de tes vendeurs.
 - Non implémenté : abonnements natifs avec tokenisation (Stripe/Adyen), capture manuelle Stripe, remboursement automatique d'un crédit résiduel, Orange Money, CinetPay, annulation de reversement Wave (`/reverse`), remboursement PayDunya (pas d'API documentée).
 - Les `go.sum` de `providers/stripe` et `providers/adyen` sont incomplets : lance `go mod tidy`.
+- **Migrations SQL** : exécutées sur PostgreSQL 16 (contraintes, requêtes d'idempotence, solde, `uuidv7()` de repli). Le `uuidv7()` natif de PostgreSQL 18 et la génération `qlx gen` ne sont pas testés.
+- **Multi-tenant** : seule la table `payments` porte la colonne propriétaire (`tenant_id`, nullable). Les autres tables ne l'ont pas encore : décide du nom (tenant ou org) puis ajoute-la partout, avec une clé étrangère et des index adaptés.
 
 ## 15. Annexes : références générées depuis le code
 
@@ -800,3 +814,4 @@ Marketplace (encaissement Wave, reversements après encaissement, grand livre, r
 - **Relance (dunning)** : rappel envoyé après une échéance impayée.
 - **Verdict** : conclusion de `ReconcilePayouts` sur un reversement.
 - **Idempotence** : rejouer une opération n'a pas d'effet supplémentaire.
+- **UUID v7** : identifiant de 128 bits dont les 48 premiers bits sont la date en millisecondes ; trié par création, unique entre tenants.

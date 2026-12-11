@@ -1,6 +1,9 @@
 -- Tables pour marketplace/ (grand livre, reversements, remboursements, litiges) et billing/ (abonnements).
 -- À copier dans tes migrations qlx. La lib ne touche jamais à la base : ces tables sont à TOI.
--- Adapte les types d'id et les noms de colonnes tenant à tes conventions.
+-- Prérequis : 000_uuidv7.sql. Les identifiants (vendeurs, abonnements, clients) sont des UUID v7 : ils entrent
+-- dans les clés d'idempotence (sale:<commande>:<vendeur>, po:<commande>:<vendeur>, sub_<id>_...), donc ils doivent
+-- être UNIQUES ENTRE TENANTS. Des numéros par tenant (1001, 1002...) entreraient en collision, et
+-- ON CONFLICT DO NOTHING cacherait la perte. Adapte le type si les tiens sont autres, mais garde cette propriété.
 
 -- ── Grand livre (marketplace.Entry) ─────────────────────────────────────────
 -- La clé primaire = marketplace.Entry.Key : déterministe, donc un webhook rejoué ou un
@@ -31,7 +34,7 @@ CREATE INDEX ledger_entries_account_idx ON ledger_entries (account, at);
 -- rejoué automatiquement : vérifie le tableau de bord du provider, puis passe-le à succeeded ou failed.
 CREATE TABLE payouts (
     reference          text        PRIMARY KEY,       -- "po:<commande>:<vendeur>" ou "po:<vendeur>:<période>"
-    seller_id          text        NOT NULL,
+    seller_id          uuid        NOT NULL,
     provider           text        NOT NULL,
     provider_payout_id text,
     amount             bigint      NOT NULL CHECK (amount > 0),
@@ -78,8 +81,8 @@ CREATE INDEX disputes_open_idx ON disputes (respond_by) WHERE status = 'open';
 
 -- ── Abonnements (billing.Subscription) ──────────────────────────────────────
 CREATE TABLE subscriptions (
-    id                   text        PRIMARY KEY,
-    customer_id          text        NOT NULL,
+    id                   uuid        PRIMARY KEY DEFAULT uuidv7(),   -- ou uuid.NewV7() côté Go : billing.New(id, ...) en a besoin avant l'insertion
+    customer_id          uuid        NOT NULL,
     plan_id              text        NOT NULL,          -- plan ACTUEL : change à chaque phase
     status               text        NOT NULL
                          CHECK (status IN ('incomplete','trialing','active','past_due','expired','canceled')),
@@ -102,7 +105,7 @@ CREATE INDEX subscriptions_live_idx ON subscriptions (status) WHERE status NOT I
 -- Factures émises (une par période) : retrouve le lien pour la relance.
 CREATE TABLE subscription_invoices (
     reference       text        PRIMARY KEY,          -- billing.Reference(...) = CheckoutRequest.Reference
-    subscription_id text        NOT NULL REFERENCES subscriptions (id),
+    subscription_id uuid        NOT NULL REFERENCES subscriptions (id),
     period          integer     NOT NULL,
     period_start    timestamptz NOT NULL,
     period_end      timestamptz NOT NULL,

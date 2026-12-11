@@ -1,6 +1,6 @@
 {
   "name": "@noobmaisfier/pay-client",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Client TypeScript léger pour la lib Go pay : crée un checkout, suit un paiement. Zéro dépendance (React optionnel).",
   "type": "module",
   "license": "MIT",
