@@ -1,7 +1,7 @@
 github.com/davecgh/go-spew v1.1.0 h1:ZDRjVQ15GmhC3fiQ8ni8+OwkZQO4DARzQgrnXU1Liz8=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
-github.com/noobmaisfier/pay v0.1.0 h1:p7OFkiRrIPlszP79NMyY/Rm97WIl2ygeqXgb2voUSt8=
-github.com/noobmaisfier/pay v0.1.0/go.mod h1:6Iwpr2e8V9UhmoP0u7ugo1aAXsYozhOwSluYLsDznSw=
+github.com/noobmaisfier/pay v0.1.1 h1:t023SYij142A3n1cQ6v6rMPkI3kI+35GcMdOCgc4lg4=
+github.com/noobmaisfier/pay v0.1.1/go.mod h1:6Iwpr2e8V9UhmoP0u7ugo1aAXsYozhOwSluYLsDznSw=
 github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 github.com/shopspring/decimal v1.6.0 h1:DcTwjCj4tJPLuGZYsR9W0hyX9pQwMIkdo26Ig1T9xX4=
