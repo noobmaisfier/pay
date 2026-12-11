@@ -50,7 +50,7 @@ test("les guards refusent une réponse qui ne respecte pas le contrat", () => {
 test("createCheckout envoie l'intention en JSON et renvoie le checkout validé", async () => {
   const { fetch, calls } = fakeFetch([{ status: 201, json: fixture("checkout.json") }]);
   const pay = createPayClient({
-    baseUrl: base + "/", // slash final toléré
+    baseUrl: base + "///", // slashes finaux tolérés (sans regex, cf. ReDoS)
     fetch,
     credentials: "include",
     headers: async () => ({ Authorization: "Bearer t0ken" }),

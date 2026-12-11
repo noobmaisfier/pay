@@ -74,8 +74,16 @@ function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+// Retire les slashes finaux en O(n) : pas de regex (évite un ReDoS polynomial
+// signalé par CodeQL sur /\/+$/ quand l'URL vient de l'appelant).
+function trimTrailingSlashes(s: string): string {
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 47 /* "/" */) end--;
+  return end === s.length ? s : s.slice(0, end);
+}
+
 export function createPayClient(options: PayClientOptions): PayClient {
-  const base = options.baseUrl.replace(/\/+$/, "");
+  const base = trimTrailingSlashes(options.baseUrl);
   const timeoutMs = options.timeoutMs ?? 15_000;
 
   async function request(method: "GET" | "POST", path: string, body: object | undefined, opts: RequestOptions = {}): Promise<unknown> {
